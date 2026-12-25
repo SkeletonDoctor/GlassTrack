@@ -296,15 +296,24 @@ struct SceneCanvas: NSViewRepresentable {
             let size = view?.bounds.size ?? .zero, wide = c.interactive ? max(size.width - 580, size.width * 0.4) : size.width
             let covered = size.height > 1 ? Float(c.bottomInset / size.height) : 0, t = tan(Float(21) * .pi / 180)
             let aspect = size.height > 1 ? Float(wide / size.height) / (1 - covered) : 1.2
-            let target = right * (x.0 + x.1) / 2 + up * (y.0 + y.1) / 2 + look * (z.0 + z.1) / 2
+            // In small typed steps: older compilers give up on longer vector expressions.
+            let midX: Float = (x.0 + x.1) / 2, midY: Float = (y.0 + y.1) / 2, midZ: Float = (z.0 + z.1) / 2
+            var target: SIMD3<Float> = right * midX
+            target += up * midY
+            target += look * midZ
+            let center = target
+            let visible: Float = t * (1 - covered)
             // How far back each point needs the camera to be. Near things need more room than far ones.
             func needed(_ p: SIMD3<Float>) -> Float {
-                let d = p - target
-                return max(abs(simd_dot(d, right)) / aspect, abs(simd_dot(d, up))) / (t * (1 - covered)) - simd_dot(d, look)
+                let d: SIMD3<Float> = p - center
+                let across: Float = abs(simd_dot(d, right)) / aspect, along: Float = abs(simd_dot(d, up))
+                return max(across, along) / visible - simd_dot(d, look)
             }
             let all = pts.map(needed).sorted()
-            let distance = max(all[all.count * 9 / 10], path.map(needed).max() ?? 0, 1) * 1.04, shift = up * (covered * distance * t)
-            return (target - look * distance - shift, target - shift)
+            let most: Float = all[all.count * 9 / 10], whole: Float = path.map(needed).max() ?? 0
+            let distance: Float = max(most, whole, 1) * 1.04
+            let aim: SIMD3<Float> = center - up * (covered * distance * t)
+            return (aim - look * distance, aim)
         }
 
         // MARK: Viewpoints
@@ -314,7 +323,11 @@ struct SceneCanvas: NSViewRepresentable {
             let start = place(first.center), f = rotation * first.rotation * SIMD3<Float>(0, 0, 1)
             let flat = SIMD3(f.x, 0, f.z), forward = simd_length(flat) > 1e-3 ? simd_normalize(flat) : SIMD3(0, 0, -1)
             let side = simd_cross(forward, SIMD3(0, 1, 0))
-            var target = start + forward * 2.6 + SIMD3(0, -0.3, 0), eye = target - forward * 5.4 + side * 4.4 + SIMD3(0, 3.3, 0)
+            var target: SIMD3<Float> = start + forward * 2.6
+            target.y -= 0.3
+            var eye: SIMD3<Float> = target - forward * 5.4
+            eye += side * 4.4
+            eye.y += 3.3
             viewer.camera?.fieldOfView = 42
             viewer.camera?.projectionDirection = .vertical
             switch c.viewpoint {
