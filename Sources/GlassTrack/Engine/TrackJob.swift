@@ -642,6 +642,18 @@ final class TrackJob: Identifiable {
                     "--database_path", databaseURL.path,
                     "--FeatureMatching.use_gpu", settings.useGPU ? "1" : "0"]
         }
+        do {
+            try await match(colmap, args, sequential: sequential)
+        } catch let error as ProcessError where !Task.isCancelled {
+            // COLMAP's default CPU matcher searches with faiss, and some faiss versions crash it
+            // (Homebrew's 1.16.1 does). The brute-force matcher is slower but doesn't use faiss.
+            emit("Matching failed (\(error.tool) exited with code \(error.code)). Trying again with the slower built-in matcher.")
+            update(.matching) { $0.fraction = 0; $0.detail = "Trying the slower matcher…" }
+            try await match(colmap, args + ["--SiftMatching.cpu_brute_force_matcher", "1"], sequential: sequential)
+        }
+    }
+
+    private func match(_ colmap: String, _ args: [String], sequential: Bool) async throws {
         try await exec(colmap, args + Self.logArgs, stage: .matching) { line, job in
             if sequential, let (i, n) = Self.bracketProgress(line) {
                 job.update(.matching) { $0.fraction = Double(i) / Double(max(n, 1)); $0.detail = "Image \(i) of \(n)" }
