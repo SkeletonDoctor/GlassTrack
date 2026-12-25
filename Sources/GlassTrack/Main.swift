@@ -8,6 +8,10 @@ enum Entry {
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--cli") {
             runCLI(Array(args[(i + 1)...]))
+        } else if let i = args.firstIndex(of: "--densify") {
+            runDensifyCLI(Array(args[(i + 1)...]))
+        } else if let i = args.firstIndex(of: "--cloud-video") {
+            runCloudVideoCLI(Array(args[(i + 1)...]))
         } else if args.contains("--check-update") || args.contains("--install-update") {
             runUpdateCLI(install: args.contains("--install-update"))
         } else {
@@ -37,10 +41,75 @@ enum Entry {
         RunLoop.main.run()
     }
 
-    /// Headless mode: GlassTrack --cli <video|folder> <outputDir> [preview|balanced|high|ultra] [step]
+    /// Builds a point cloud from an existing project:
+    /// GlassTrack --densify <project folder> <out.ply> [draft|standard|fine|maximum]
+    static func runDensifyCLI(_ a: [String]) {
+        guard a.count >= 2 else {
+            print("usage: GlassTrack --densify <project folder> <out.ply> [draft|standard|fine|maximum]")
+            exit(2)
+        }
+        let dir = URL(fileURLWithPath: a[0])
+        var s = CloudSettings()
+        if a.count > 2, let d = CloudDetail(rawValue: a[2]) { s.detail = d }
+        let options = s.engineOptions
+        Task.detached {
+            do {
+                let models = (try? FileManager.default.contentsOfDirectory(at: dir.appendingPathComponent("sparse"), includingPropertiesForKeys: nil)) ?? []
+                guard let best = models.max(by: { registeredImageCount(inBinaryModel: $0) < registeredImageCount(inBinaryModel: $1) }),
+                      let scene = ColmapScene.load(from: best) else { throw PipelineError("No solved model in \(dir.path).") }
+                let start = Date()
+                let cloud = try await DenseReconstructor().run(scene: scene, imagesDir: dir.appendingPathComponent("images"), options: options,
+                                                               log: { print($0) }, progress: { _ in })
+                print(String(format: "Built in %.1f s, spacing %.5f", Date().timeIntervalSince(start), cloud.spacing))
+                try cloud.writePLY(to: URL(fileURLWithPath: a[1]))
+                exit(0)
+            } catch {
+                print("Failed: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+        RunLoop.main.run()
+    }
+
+    /// Renders a cinematic movie of a cloud:
+    /// GlassTrack --cloud-video <project folder> <out.mp4|out.mov> [preset] [move] [seconds] [cloud.ply]
+    static func runCloudVideoCLI(_ a: [String]) {
+        guard a.count >= 2 else {
+            print("usage: GlassTrack --cloud-video <project folder> <out.mp4|out.mov> [\(CloudPreset.allCases.map(\.rawValue).joined(separator: "|"))] [\(CloudMove.allCases.map(\.rawValue).joined(separator: "|"))] [seconds] [cloud.ply]")
+            exit(2)
+        }
+        let dir = URL(fileURLWithPath: a[0]), out = URL(fileURLWithPath: a[1])
+        Task.detached {
+            do {
+                let ply = a.count > 5 ? URL(fileURLWithPath: a[5]) : dir.appendingPathComponent("dense/cloud.ply")
+                let models = (try? FileManager.default.contentsOfDirectory(at: dir.appendingPathComponent("sparse"), includingPropertiesForKeys: nil)) ?? []
+                guard let best = models.max(by: { registeredImageCount(inBinaryModel: $0) < registeredImageCount(inBinaryModel: $1) }),
+                      let scene = ColmapScene.load(from: best), let cloud = DenseCloud(ply: ply, spacing: 0) else { throw PipelineError("No point cloud in \(dir.path).") }
+                var shot = CloudShot()
+                if a.count > 2, let p = CloudPreset(rawValue: a[2]) { shot.style = p.style }
+                if a.count > 3, let m = CloudMove(rawValue: a[3]) { shot.move = m }
+                if a.count > 4, let s = Double(a[4]) { shot.seconds = s }
+                shot.proRes = out.pathExtension == "mov"
+                let model = scene.sparse, frame = CloudFrame(points: cloud.positions, rotation: model.alignment)
+                let cam = scene.images.first.flatMap { scene.cameras[$0.camera] }
+                let camera = frame.camera(for: model, points: cloud.positions, halfHeight: cam.map { Float($0.height) / 2 / $0.pinhole.y } ?? 0.36)
+                let renderer = try CloudRenderer(), start = Date()
+                renderer.load(CloudRenderer.pack(cloud, edit: CloudEdit(), frame: frame), spacing: cloud.estimatedSpacing * frame.scale, home: camera)
+                try await CloudVideo.export(renderer: renderer, shot: shot, camera: camera, to: out) { _ in }
+                print(String(format: "Rendered %.0f s of video in %.1f s: %@", shot.seconds, Date().timeIntervalSince(start), out.path))
+                exit(0)
+            } catch {
+                print("Failed: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+        RunLoop.main.run()
+    }
+
+    /// Headless mode: GlassTrack --cli <video|folder> <outputDir> [preview|balanced|high|ultra] [step] [options]
     static func runCLI(_ a: [String]) {
         guard a.count >= 2 else {
-            print("usage: GlassTrack --cli <video|folder> <outputDir> [quality] [frameStep] [mask]")
+            print("usage: GlassTrack --cli <video|folder> <outputDir> [quality] [frameStep] [mask] [height=<m>] [cloud|dense] [detail=draft|standard|fine|maximum] [mesh] [las] [xyz]")
             exit(2)
         }
         MainActor.assumeIsolated {
@@ -51,6 +120,13 @@ enum Entry {
             if let h = a.dropFirst(4).first(where: { $0.hasPrefix("height=") }), let m = Double(h.dropFirst(7)) {
                 s.cameraHeight = m
             }
+            let extra = a.dropFirst(4)
+            if extra.contains("cloud") { s.mode = .cloud }
+            if extra.contains("dense") { s.denseCloud = true }
+            if let d = extra.first(where: { $0.hasPrefix("detail=") }) { s.cloud.detail = CloudDetail(rawValue: String(d.dropFirst(7))) ?? .standard }
+            s.cloud.mesh = extra.contains("mesh")
+            s.cloud.exportLAS = extra.contains("las")
+            s.cloud.exportXYZ = extra.contains("xyz")
             s.undistort = false
             let job = TrackJob(input: URL(fileURLWithPath: a[0]), settings: s,
                                outputRoot: URL(fileURLWithPath: a[1]))
@@ -70,6 +146,7 @@ enum Entry {
                 if let s = job.stats {
                     print("Registered \(s.registeredImages)/\(s.totalImages), points \(s.points), reproj \(s.meanReprojectionError ?? -1)")
                 }
+                if let c = job.cloudInfo { print("Cloud: \(c.points) points, spacing \(c.spacing), levelled \(c.levelled)") }
                 print("Project: \(job.projectDir.path)")
                 exit(job.status == .finished ? 0 : 1)
             }
@@ -106,15 +183,34 @@ struct GlassTrackApp: App {
         }
         .handlesExternalEvents(matching: ["*"])
         .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1440, height: 900)
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("New Track…") { store.selection = nil }
+                Button("New…") { store.selection = nil }
                     .keyboardShortcut("n")
             }
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { Task { await updater.check(manual: true) } }
                     .disabled(updater.isBusy)
+            }
+            CommandGroup(before: .sidebar) {
+                let viewer = Viewer.shared
+                Button("3D") { viewer.show(.scene) }.keyboardShortcut("1")
+                Button("Footage") { viewer.show(.footage) }.keyboardShortcut("2")
+                Button("Cinematic") { viewer.show(.cinema) }.keyboardShortcut("3")
+                Divider()
+                Button("Reset 3D View") { viewer.look(from: .overview) }.keyboardShortcut("0")
+                Button("Look Through Solved Camera") { viewer.look(from: .camera) }.keyboardShortcut("4")
+                Button(viewer.panelsHidden ? "Show Panels" : "Hide Panels") { withAnimation(.smooth) { viewer.panelsHidden.toggle() } }
+                    .keyboardShortcut("\\")
+                Divider()
+            }
+            CommandMenu("Playback") {
+                let viewer = Viewer.shared
+                Button(viewer.playing || viewer.cinema.previewing ? "Pause" : "Play") { viewer.togglePlayback() }.keyboardShortcut(.space, modifiers: [])
+                Button("Next Frame") { viewer.step(1) }.keyboardShortcut(.rightArrow, modifiers: .command)
+                Button("Previous Frame") { viewer.step(-1) }.keyboardShortcut(.leftArrow, modifiers: .command)
             }
             CommandGroup(replacing: .help) {
                 Button("GlassTrack on GitHub") { NSWorkspace.shared.open(Updater.repoURL) }
@@ -211,6 +307,13 @@ final class JobStore {
         pump()
     }
 
+    /// Runs the cloud steps again on a finished job: everything, or only the files after an edit.
+    func redoCloud(_ job: TrackJob, rebuild: Bool) {
+        job.redoCloud(rebuild: rebuild)
+        save()
+        pump()
+    }
+
     // MARK: Persistence
 
     private static var storeURL: URL {
@@ -292,11 +395,11 @@ final class JobStore {
         guard !NSApp.isActive, job.status != .cancelled, Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
         if job.status == .finished {
-            content.title = "Camera track finished"
-            content.body = job.blendURL != nil ? "\(job.name) is ready to open in Blender." : "\(job.name) is solved."
+            content.title = "\(job.settings.mode.title) finished"
+            content.body = job.blendURL != nil ? "\(job.name) is ready to open in Blender." : "\(job.name) is ready."
         } else {
-            content.title = "Camera track failed"
-            content.body = "\(job.name) couldn't be solved. Open GlassTrack for details."
+            content.title = "\(job.settings.mode.title) failed"
+            content.body = "\(job.name) couldn't be finished. Open GlassTrack for details."
         }
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: job.id.uuidString, content: content, trigger: nil))

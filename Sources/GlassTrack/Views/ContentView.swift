@@ -1,184 +1,242 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
+/// The window: a full-size canvas with glass panels floating over it.
 struct ContentView: View {
     @Environment(JobStore.self) private var store
     @Environment(Toolchain.self) private var toolchain
     @Environment(Updater.self) private var updater
+    @State private var viewer = Viewer.shared
+    @State private var draft: TrackJob?
+    @State private var targeted = false
+    @State private var importing = false
 
     var body: some View {
         @Bindable var updater = updater
-        NavigationSplitView {
-            SidebarView()
-                .navigationSplitViewColumnWidth(min: 230, ideal: 260, max: 320)
-        } detail: {
-            ZStack {
-                AmbientBackground(image: store.selectedJob?.thumbnail)
+        ZStack {
+            Theme.backdrop
+            if !toolchain.isReady {
+                SetupView()
+            } else if let job = store.selectedJob {
+                JobCanvas(job: job, viewer: viewer).id(job.id)
+            } else if let draft {
+                DraftCanvas(job: draft)
+            } else {
+                welcome.padding(.leading, 226)
+            }
+        }
+        .ignoresSafeArea()
+        .overlay(alignment: .leading) {
+            if toolchain.isReady && !viewer.panelsHidden { LibraryPanel().padding(12).ignoresSafeArea() }
+        }
+        .overlay(alignment: .trailing) {
+            if toolchain.isReady && !viewer.panelsHidden {
                 Group {
-                    if !toolchain.isReady {
-                        SetupView()
-                    } else if let job = store.selectedJob {
-                        JobDetailView(job: job)
-                            .id(job.id)
-                    } else {
-                        NewTrackView()
-                    }
+                    if let job = store.selectedJob { InspectorPanel(job: job, viewer: viewer).id(job.id) }
+                    else if let draft { DraftPanel(job: draft, onCancel: { self.draft = nil }, onStart: { start(draft) }).id(draft.id) }
                 }
-                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                .padding(12).ignoresSafeArea()
             }
-            .animation(.smooth, value: store.selection)
         }
-        .onAppear { toolchain.refresh() }
+        .overlay {
+            if targeted, toolchain.isReady {
+                RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Theme.accent, lineWidth: 3).padding(6).ignoresSafeArea().allowsHitTesting(false)
+            }
+        }
+        .tint(Theme.accent)
+        .preferredColorScheme(.dark)
+        .modifier(TallTitlebar())
+        .dropDestination(for: URL.self) { urls, _ in
+            guard toolchain.isReady, let url = urls.first else { return false }
+            load(url)
+            return true
+        } isTargeted: { targeted = $0 }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .folder]) {
+            if case .success(let url) = $0 { load(url) }
+        }
         .sheet(isPresented: $updater.showSheet) { UpdateSheet() }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    store.selection = nil
-                } label: {
-                    Label("New Track", systemImage: "plus")
-                }
-                .help("New camera track (⌘N)")
-            }
+        .onAppear { toolchain.refresh(); consumePending() }
+        .onChange(of: store.pendingOpen) { consumePending() }
+    }
+
+    private var welcome: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "viewfinder").font(.system(size: 54, weight: .ultraLight)).foregroundStyle(targeted ? Theme.accent : .secondary)
+            Text("Drop a video or a folder of photos").font(.title2.weight(.semibold))
+            Text("Track the camera, or scan the scene into a point cloud.").foregroundStyle(.secondary)
+            Button("Choose File…") { importing = true }
+                .buttonStyle(.primaryCompact).keyboardShortcut("o").padding(.top, 6)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func consumePending() {
+        guard let url = store.pendingOpen else { return }
+        store.pendingOpen = nil
+        load(url)
+    }
+
+    private func load(_ url: URL) {
+        _ = url.startAccessingSecurityScopedResource()
+        let job = TrackJob(input: url, settings: store.defaultSettings, outputRoot: store.outputRoot)
+        if job.inputKind == .imageFolder { job.settings.sampling = .everyNth }
+        store.selection = nil
+        draft = job
+        Task { await job.loadInputPreview() }
+    }
+
+    private func start(_ job: TrackJob) {
+        draft = nil
+        store.enqueue(job)
     }
 }
 
-struct SidebarView: View {
-    @Environment(JobStore.self) private var store
-    @Environment(Updater.self) private var updater
-    @Environment(Toolchain.self) private var toolchain
-
-    var body: some View {
-        ScrollView {
-            GlassEffectContainer(spacing: 8) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Button {
-                        store.selection = nil
-                    } label: {
-                        Label("New Track", systemImage: "plus.viewfinder")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .buttonStyle(.liquidGlass(store.selection == nil ? .primary : .secondary))
-                    .padding(.bottom, 10)
-
-                    Text("Tracks")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 6)
-
-                    if store.jobs.isEmpty {
-                        Text("No tracks yet")
-                            .foregroundStyle(.tertiary)
-                            .font(.callout)
-                            .padding(.leading, 6)
-                    }
-                    ForEach(store.jobs) { job in
-                        let selected = store.selection == job.id
-                        Button {
-                            withAnimation(.smooth) { store.selection = job.id }
-                        } label: {
-                            JobRow(job: job, selected: selected)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(8)
-                                .contentShape(.rect(cornerRadius: 16))
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(selected ? .regular.tint(Color.accentColor.opacity(0.35)).interactive()
-                                              : .regular.interactive(),
-                                     in: .rect(cornerRadius: 16, style: .continuous))
-                        .contextMenu {
-                            if job.status == .finished, let blend = job.blendURL {
-                                Button("Open in Blender") { NSWorkspace.shared.open(blend) }
-                            }
-                            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([job.projectDir]) }
-                            if job.status == .running {
-                                Button("Cancel") { job.cancel() }
-                            } else if job.status != .idle {
-                                Button(job.status == .finished ? "Solve Again" : "Try Again") {
-                                    store.retry(job, fromScratch: job.status == .finished)
-                                }
-                            }
-                            Divider()
-                            Button("Remove from List", role: .destructive) { store.remove(job) }
-                        }
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-            }
-        }
-        .scrollContentBackground(.hidden)
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 8) {
-                UpdateBanner()
-                ToolStatusFooter()
-            }
-            .padding(12)
-            .animation(.smooth, value: updater.offered)
-        }
-    }
-}
-
-private struct JobRow: View {
+private struct DraftCanvas: View {
     let job: TrackJob
-    var selected = false
-
     var body: some View {
-        HStack(spacing: 10) {
-            Group {
-                if let img = job.thumbnail {
-                    Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
-                } else {
-                    Image(systemName: job.inputKind == .video ? "film" : "photo.stack")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .frame(width: 44, height: 30)
-            .clipShape(.rect(cornerRadius: 6))
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(job.name).lineLimit(1).font(.callout.weight(.semibold))
-                    .foregroundStyle(selected ? .white : .primary)
-                    .shadow(color: selected ? .black.opacity(0.25) : .clear, radius: 1, y: 0.5)
-                if job.status == .running {
-                    Text("Tracking · \(Int(job.overallProgress * 100))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(selected ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary))
-                        .contentTransition(.numericText())
-                } else {
-                    HStack(spacing: 4) {
-                        Circle().fill(job.status.color).frame(width: 6, height: 6)
-                        Text(job.status == .idle ? "Queued" : job.status.label)
-                            .font(.caption)
-                            .foregroundStyle(selected ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary))
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-            if job.status == .running {
-                ProgressRing(progress: job.overallProgress, lineWidth: 3, tint: selected ? .white : .accentColor)
-                    .frame(width: 20, height: 20)
-                    .padding(.trailing, 2)
-            }
-        }
-        .padding(.vertical, 2)
+        if let image = job.thumbnail { FilledImage(image: image) } else { ProgressView().controlSize(.large) }
     }
 }
 
-private struct ToolStatusFooter: View {
-    @Environment(Toolchain.self) private var toolchain
+struct FilledImage: View {
+    let image: NSImage
+    var body: some View {
+        GeometryReader { g in
+            Image(nsImage: image).resizable().aspectRatio(contentMode: .fill).frame(width: g.size.width, height: g.size.height).clipped()
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// The solve or cloud itself, with the canvas switch, playback and progress docked around it.
+private struct JobCanvas: View {
+    @Bindable var job: TrackJob
+    @Bindable var viewer: Viewer
+    private var available: [CanvasKind] { viewer.available(for: job) }
+    private var kind: CanvasKind? { viewer.kind(for: job) }
+
+    private var frame: Int { job.status == .finished ? viewer.frame : max(0, (job.footage?.cameraIndex.lastIndex { $0 != nil }) ?? 0) }
+    private var showsCameras: Bool { viewer.showCameras ?? (job.settings.mode == .track || job.status != .finished) }
+    private var left: CGFloat { viewer.panelsHidden ? 14 : 238 }
+    private var right: CGFloat { viewer.panelsHidden ? 14 : 324 }
 
     var body: some View {
-        HStack(spacing: 10) {
-            ForEach([Toolchain.Tool.colmap, .ffmpeg, .blender]) { tool in
-                let ok = toolchain.isInstalled(tool)
-                Label(tool.title, systemImage: ok ? "checkmark.circle.fill" : "xmark.circle")
-                    .foregroundStyle(ok ? Color.green : (tool.required ? .red : .secondary))
-                    .font(.caption2.weight(.medium))
-                    .labelStyle(.titleAndIcon)
+        ZStack {
+            switch kind {
+            case .cinema: CinemaCanvas(job: job, session: viewer.cinema, insets: EdgeInsets(top: 64, leading: left, bottom: 84, trailing: right))
+            case .scene: if let m = job.model { scene(m, interactive: true) }
+            case .footage: footage
+            case .depth: if let d = job.depthPreview { FilledImage(image: d) }
+            case nil:
+                if job.status == .finished {
+                    if job.loadingResults { ProgressView("Loading…").controlSize(.large) }
+                    else { ContentUnavailableView("The project files are missing", systemImage: "questionmark.folder", description: Text(job.projectDir.path(percentEncoded: false))).padding(.leading, left).padding(.trailing, right) }
+                } else { ProgressView().controlSize(.large) }
             }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
-        .glassEffect(.regular, in: .capsule)
+        .overlay(alignment: .top) { topBar.padding(.top, 12).padding(.leading, viewer.panelsHidden ? 100 : left).padding(.trailing, right) }
+        .overlay(alignment: .bottom) { dock.padding(.bottom, 14).padding(.leading, left).padding(.trailing, right) }
+        .task(id: job.status == .finished) {
+            await job.loadResults()
+            viewer.reset(for: job)
+        }
+    }
+
+    private func scene(_ m: SparseModel, interactive: Bool) -> some View {
+        SceneCanvas(model: m, cloud: job.status == .finished ? job.cloud : nil, info: job.status == .finished ? job.cloudInfo : nil,
+                    footage: job.footage, frame: frame,
+                    look: .init(coloring: viewer.coloring, pointScale: interactive ? viewer.pointScale : 1, grid: interactive && viewer.showGrid,
+                                cameras: showsCameras || !interactive, edit: job.cloudEdit, cropBox: interactive && viewer.cropping && job.cloud != nil),
+                    viewpoint: interactive ? viewer.viewpoint : .overview, viewpointToken: interactive ? viewer.viewpointToken : 0, interactive: interactive,
+                    bottomInset: interactive && job.status == .finished && job.settings.mode == .track ? 190 : 0)
+    }
+
+    @ViewBuilder private var footage: some View {
+        if let t = job.footage { FootageCanvas(track: t, frame: frame, points: viewer.showPoints) }
+        else if let image = job.thumbnail { FilledImage(image: image) }
+    }
+
+    // MARK: Top
+
+    @ViewBuilder private var topBar: some View {
+        if let kind {
+            GlassEffectContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    if available.count > 1 {
+                        HStack(spacing: 2) {
+                            ForEach(available) { k in
+                                Button { viewer.show(k) } label: {
+                                    Text(k.title).fontWeight(.medium).foregroundStyle(k == kind ? .black : .primary)
+                                        .padding(.horizontal, 14).frame(height: 28)
+                                        .background(k == kind ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.clear), in: .capsule).contentShape(.capsule)
+                                }
+                                .buttonStyle(.plain).accessibilityAddTraits(k == kind ? .isSelected : [])
+                            }
+                        }
+                        .padding(4).glassEffect(.regular, in: .capsule)
+                    }
+                    if kind == .scene { sceneMenu } else if kind == .footage, job.footage != nil {
+                        icon(viewer.showPoints ? "circle.grid.cross.fill" : "circle.grid.cross", viewer.showPoints ? "Hide tracked points" : "Show tracked points") { viewer.showPoints.toggle() }
+                    }
+                }
+            }
+        }
+    }
+
+    private var sceneMenu: some View {
+        Menu {
+            Section("View from") {
+                Button("Overview") { viewer.look(from: .overview) }
+                Button("Top") { viewer.look(from: .top) }
+                Button("Side") { viewer.look(from: .side) }
+                Button("Solved Camera") { viewer.look(from: .camera) }
+            }
+            Section("Show") {
+                Toggle("Camera Path", isOn: Binding(get: { showsCameras }, set: { viewer.showCameras = $0 }))
+                Toggle("Ground Grid", isOn: $viewer.showGrid)
+            }
+        } label: { Image(systemName: "eye").frame(width: 36, height: 36).contentShape(.circle) }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+            .glassEffect(.regular.interactive(), in: .circle).help("Viewpoint and what to show").accessibilityLabel("View options")
+    }
+
+    private func icon(_ name: String, _ help: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: name).frame(width: 36, height: 36).contentShape(.circle) }
+            .buttonStyle(.plain).glassEffect(.regular.interactive(), in: .circle).help(help).accessibilityLabel(help)
+    }
+
+    // MARK: Bottom
+
+    @ViewBuilder private var dock: some View {
+        if kind == .cinema { CinemaDock(job: job, session: viewer.cinema) } else if job.status == .finished, let t = job.footage, t.frames.count > 1, job.settings.mode == .track || kind == .footage || showsCameras {
+            VStack(alignment: .trailing, spacing: 12) {
+                if job.settings.mode == .track { inset }
+                Timeline(job: job, track: t, viewer: viewer)
+            }
+        } else if job.status == .running {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                HStack(spacing: 14) {
+                    Text("\(Int(job.overallProgress * 100))%").font(.title3.weight(.semibold)).monospacedDigit()
+                    ProgressView(value: job.overallProgress).progressViewStyle(.linear)
+                    Text(job.eta.map { "About \(TrackJob.format($0)) left" } ?? "Estimating…").foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                }
+                .padding(.horizontal, 20).padding(.vertical, 13).frame(maxWidth: 560).glassEffect(.regular, in: .capsule)
+            }
+        }
+    }
+
+    /// The other canvas in miniature; a click swaps the two.
+    @ViewBuilder private var inset: some View {
+        if let m = job.model, kind != nil, job.footage != nil {
+            let other: CanvasKind = kind == .scene ? .footage : .scene
+            Button { viewer.show(other) } label: {
+                Group { if other == .scene { scene(m, interactive: false).allowsHitTesting(false) } else { footage } }
+                    .frame(width: 214, height: 132).background(Color(red: 0.09, green: 0.1, blue: 0.12)).clipShape(.rect(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.18)))
+                    .overlay(alignment: .bottomLeading) { Text(other.title).font(.caption.weight(.medium)).padding(8).shadow(radius: 3) }
+                    .contentShape(.rect(cornerRadius: 16))
+            }
+            .buttonStyle(.plain).help("Switch to \(other.title)").accessibilityLabel("Switch to \(other.title)")
+        }
     }
 }

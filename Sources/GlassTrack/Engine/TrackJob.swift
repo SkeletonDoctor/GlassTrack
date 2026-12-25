@@ -2,14 +2,17 @@ import AppKit
 import AVFoundation
 import Foundation
 import Observation
+import simd
 
 struct PipelineError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
+
+    static let unsolved = PipelineError("The camera couldn't be solved. It has to move through the scene: a locked-off shot or a pan on the spot has no depth to measure. If it does move, try using more frames or a higher quality.")
 }
 
-/// One camera-tracking job: video/photos in → COLMAP solve → Blender scene out.
+/// One job: video/photos in → COLMAP solve → camera track and/or dense point cloud out.
 @MainActor
 @Observable
 final class TrackJob: Identifiable {
@@ -28,6 +31,16 @@ final class TrackJob: Identifiable {
     var thumbnail: NSImage?
     var stats: SolveStats?
     var model: SparseModel?
+    var footage: FootageTrack?
+    var cloud: DenseCloud?
+    var cloudInfo: CloudInfo?
+    /// Viewer edits, and the version of them the files on disk were written with.
+    var cloudEdit = CloudEdit()
+    var savedEdit = CloudEdit()
+    var shot = CloudShot()                 // cinematic look and camera move
+    /// The newest depth map while a point cloud is being built.
+    var depthPreview: NSImage?
+    var loadingResults = false
     var startedAt: Date?
     var finishedAt: Date?
     var blendURL: URL?
@@ -53,6 +66,10 @@ final class TrackJob: Identifiable {
     var textModelDir: URL { projectDir.appendingPathComponent("sparse_txt", isDirectory: true) }
     var undistortedDir: URL { projectDir.appendingPathComponent("undistorted", isDirectory: true) }
     var masksDir: URL { projectDir.appendingPathComponent("masks", isDirectory: true) }
+    var denseDir: URL { projectDir.appendingPathComponent("dense", isDirectory: true) }
+    var cloudURL: URL { denseDir.appendingPathComponent("cloud.ply") }
+    var editedCloudURL: URL { denseDir.appendingPathComponent("cloud_edited.ply") }
+    var exportsDir: URL { projectDir.appendingPathComponent("exports", isDirectory: true) }
 
     init(input: URL, settings: JobSettings, outputRoot: URL) {
         id = UUID()
@@ -88,9 +105,14 @@ final class TrackJob: Identifiable {
         platePath = s.platePath
         if let w = s.extractWidth, let h = s.extractHeight { extractSize = (w, h) }
         folderName = s.folderName
+        cloudInfo = s.cloudInfo
+        cloudEdit = s.cloudEdit ?? CloudEdit()
+        savedEdit = s.savedEdit ?? CloudEdit()
+        shot = s.shot ?? CloudShot()
         // Saves from older versions may lack newer stages; add them in pipeline order.
+        let optional: Set<StageID> = [.masks, .dense, .files, .mesh]
         stages = StageID.allCases.map { id in
-            s.stages.first { $0.id == id } ?? StageProgress(id: id, state: id == .masks ? .skipped : .pending)
+            s.stages.first { $0.id == id } ?? StageProgress(id: id, state: optional.contains(id) ? .skipped : .pending)
         }
 
         // A solve that was running when the app quit resumes from its last finished stage.
@@ -101,9 +123,6 @@ final class TrackJob: Identifiable {
             }
             log.append("── Resuming after relaunch ──")
         }
-        if status == .finished {
-            model = SparseModel.load(from: textModelDir)
-        }
     }
 
     var snapshot: JobSnapshot {
@@ -112,7 +131,28 @@ final class TrackJob: Identifiable {
                     status: status, stages: stages, log: Array(log.suffix(400)), videoInfo: videoInfo,
                     imageCount: imageCount, stats: stats, startedAt: startedAt, finishedAt: finishedAt,
                     blendPath: blendURL?.path, frameMap: frameMap,
-                    extractWidth: extractSize?.0, extractHeight: extractSize?.1, platePath: platePath)
+                    extractWidth: extractSize?.0, extractHeight: extractSize?.1, platePath: platePath,
+                    cloudInfo: cloudInfo, cloudEdit: cloudEdit, savedEdit: savedEdit, shot: shot)
+    }
+
+    /// Loads the solve (and the point cloud) for viewing. Runs when a finished job is first shown.
+    func loadResults() async {
+        guard status == .finished, model == nil || (cloudInfo != nil && cloud == nil), !loadingResults else { return }
+        loadingResults = true
+        defer { loadingResults = false }
+        let dir = try? bestModel(), ply = cloudURL, spacing = Float(cloudInfo?.solveSpacing ?? 0), wantsCloud = cloudInfo != nil
+        let (scene, dense) = await Task.detached { () -> (ColmapScene?, DenseCloud?) in
+            (dir.flatMap(ColmapScene.load), wantsCloud ? DenseCloud(ply: ply, spacing: spacing) : nil)
+        }.value
+        if let scene { await show(scene) }
+        cloud = dense
+    }
+
+    private func show(_ scene: ColmapScene) async {
+        let map = frameMap, dir = imagesDir
+        let (sparse, track) = await Task.detached { (scene.sparse, FootageTrack(scene: scene, frames: map, imagesDir: dir)) }.value
+        model = sparse
+        footage = track
     }
 
     /// Restores the thumbnail of a track loaded from disk.
@@ -121,7 +161,7 @@ final class TrackJob: Identifiable {
         if inputKind == .video, FileManager.default.fileExists(atPath: inputURL.path) {
             let gen = AVAssetImageGenerator(asset: AVURLAsset(url: inputURL))
             gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 1200, height: 1200)
+            gen.maximumSize = CGSize(width: 1920, height: 1920)
             if let cg = try? await gen.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image {
                 thumbnail = NSImage(cgImage: cg, size: .zero)
                 return
@@ -148,6 +188,14 @@ final class TrackJob: Identifiable {
     }
 
     var currentStage: StageProgress? { stages.first { $0.state == .running } }
+
+    /// Time spent in all finished stages, including any redone later.
+    var workTime: TimeInterval {
+        stages.reduce(0) { sum, s in
+            guard s.state == .done, let a = s.startedAt, let b = s.finishedAt else { return sum }
+            return sum + b.timeIntervalSince(a)
+        }
+    }
 
     var elapsed: TimeInterval {
         guard let startedAt else { return 0 }
@@ -180,7 +228,7 @@ final class TrackJob: Identifiable {
             let asset = AVURLAsset(url: inputURL)
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 1200, height: 1200)
+            gen.maximumSize = CGSize(width: 1920, height: 1920)
             if let cg = try? await gen.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image {
                 thumbnail = NSImage(cgImage: cg, size: .zero)
             }
@@ -228,9 +276,14 @@ final class TrackJob: Identifiable {
             stats = nil
             model = nil
             blendURL = nil
+            footage = nil
+            cloud = nil
+            cloudInfo = nil
             stages = StageID.allCases.map { StageProgress(id: $0) }
         }
-        if !settings.undistort { setState(.undistort, .skipped) }
+        if !settings.undistort || settings.mode == .cloud { setState(.undistort, .skipped) }
+        if !settings.buildsCloud { setState(.dense, .skipped); setState(.files, .skipped) }
+        if settings.mode != .cloud || !settings.cloud.mesh { setState(.mesh, .skipped) }
         if !settings.maskPeople { setState(.masks, .skipped) }
         if !settings.buildBlend || ToolLocator.blender() == nil { setState(.blender, .skipped) }
         onPersist?()
@@ -251,13 +304,31 @@ final class TrackJob: Identifiable {
             let best = isDone(.mapping)
                 ? try bestModel()
                 : try await stage(.mapping) { try await self.mapping(colmap) }
-            if settings.undistort && !isDone(.undistort) {
+            if stages.first(where: { $0.id == .undistort })?.state == .pending {
                 try await stage(.undistort) { try await self.undistort(colmap, model: best) }
             }
             if !isDone(.export) { try await stage(.export) { try await self.export(colmap, model: best) } }
+            if settings.buildsCloud {
+                if !isDone(.dense) { try await stage(.dense) { try await self.buildCloud(model: best) } }
+                if !isDone(.files) { try await stage(.files) { try await self.writeCloudFiles(model: best) } }
+            }
+            if stages.first(where: { $0.id == .mesh })?.state == .pending {
+                do {
+                    try await stage(.mesh) { try await self.buildMesh(colmap) }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch where !Task.isCancelled {
+                    // The cloud is still good; carry on without the mesh.
+                    emit("No surface mesh: \(error.localizedDescription)")
+                    try? FileManager.default.removeItem(at: exportsDir.appendingPathComponent("\(name)_mesh.ply"))
+                    markRunning(as: .failed("Couldn't build a mesh from this cloud"))
+                }
+            }
             if stages.first(where: { $0.id == .blender })?.state == .pending {
                 try await stage(.blender) { try await self.buildBlend() }
             }
+            if model == nil || footage == nil, let scene = await Task.detached(operation: { ColmapScene.load(from: best) }).value { await show(scene) }
+            depthPreview = nil
             status = .finished
             emit("✓ Solve finished in \(Self.format(elapsed)).")
         } catch is CancellationError {
@@ -337,7 +408,19 @@ final class TrackJob: Identifiable {
             redo(from: .mapping, because: "The solved model is missing")
         } else if isDone(.export) && !fm.fileExists(atPath: textModelDir.appendingPathComponent("images.txt").path) {
             redo(from: .export, because: "The exported model is missing")
+        } else if isDone(.dense) && !fm.fileExists(atPath: cloudURL.path) {
+            redo(from: .dense, because: "The point cloud is missing")
         }
+    }
+
+    /// Queues the cloud stages again: all of them after a settings change, or only the
+    /// files, mesh and Blender scene after an edit in the viewer.
+    func redoCloud(rebuild: Bool) {
+        let redo: [StageID] = rebuild ? [.dense, .files, .mesh, .blender] : [.files, .mesh, .blender]
+        for i in stages.indices where redo.contains(stages[i].id) { stages[i] = StageProgress(id: stages[i].id) }
+        if rebuild { cloud = nil; cloudInfo = nil; cloudEdit = CloudEdit(); savedEdit = CloudEdit(); shot.camera = nil; shot.style.focus = nil }
+        blendURL = nil
+        status = .idle
     }
 
     /// Clears progress so the next start solves from scratch.
@@ -346,6 +429,12 @@ final class TrackJob: Identifiable {
         stages = StageID.allCases.map { StageProgress(id: $0) }
         stats = nil
         model = nil
+        footage = nil
+        cloud = nil
+        cloudInfo = nil
+        cloudEdit = CloudEdit()
+        savedEdit = CloudEdit()
+        shot.camera = nil; shot.style.focus = nil
         blendURL = nil
     }
 
@@ -598,14 +687,26 @@ final class TrackJob: Identifiable {
                 return false
             }
         } else {
-            let args = ["mapper",
+            var args = ["mapper",
                         "--database_path", databaseURL.path,
                         "--image_path", imagesDir.path,
                         "--output_path", sparseDir.path,
                         "--Mapper.ba_refine_principal_point", "0",
                         "--Mapper.ba_refine_focal_length", "1",
                         "--Mapper.ba_refine_extra_params", settings.cameraModel == .pinhole || settings.cameraModel == .simplePinhole ? "0" : "1"]
-            try await exec(colmap, args + Self.logArgs, stage: .mapping) { line, job in
+            // COLMAP can write the model while it grows, which the 3D view shows live.
+            let live = projectDir.appendingPathComponent("sparse_live", isDirectory: true)
+            try? fm.removeItem(at: live)
+            defer { try? fm.removeItem(at: live) }
+            var watcher: Task<Void, Never>?
+            defer { watcher?.cancel() }
+            if let option = await Self.snapshotOption(colmap) {
+                try fm.createDirectory(at: live, withIntermediateDirectories: true)
+                args += ["--Mapper.snapshot_path", live.path, option, "\(max(4, total / 15))"]
+                watcher = Task { [weak self] in await self?.watchSnapshots(in: live) }
+            }
+            do {
+              try await exec(colmap, args + Self.logArgs, stage: .mapping) { line, job in
                 // COLMAP 3: "Registering image #42 (17)"; COLMAP 4: "Registering image #229 (num_reg_frames=90)"
                 if line.contains("Registering image #"),
                    let open = line.lastIndex(of: "("), let close = line.lastIndex(of: ")"), open < close,
@@ -620,6 +721,13 @@ final class TrackJob: Identifiable {
                     job.update(.mapping) { if !$0.detail.contains("bundle") { $0.detail += $0.detail.isEmpty ? "Bundle adjustment" : " · bundle adjust" } }
                 }
                 return false
+              }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch where !Task.isCancelled {
+                // COLMAP exits with an error when it finds no starting pair, typically because the
+                // camera mostly moves forward. The relaxed attempt below handles those shots.
+                emit("The first attempt found no solution: \(error.localizedDescription)")
             }
         }
 
@@ -637,21 +745,29 @@ final class TrackJob: Identifiable {
                         "--image_path", imagesDir.path,
                         "--output_path", retryDir.path,
                         "--Mapper.ba_refine_principal_point", "0",
-                        "--Mapper.init_min_tri_angle", "4",
+                        "--Mapper.init_min_tri_angle", "2",
+                        "--Mapper.init_max_forward_motion", "1",
                         "--Mapper.init_min_num_inliers", "50",
                         "--Mapper.min_num_matches", "10",
                         "--Mapper.abs_pose_min_num_inliers", "15",
                         "--Mapper.filter_max_reproj_error", "6"]
-            try await exec(colmap, args + Self.logArgs, stage: .mapping) { line, job in
-                if line.contains("Registering image #"),
-                   let open = line.lastIndex(of: "("), let close = line.lastIndex(of: ")"), open < close,
-                   let n = Int(line[line.index(after: open)..<close].split(separator: "=").last ?? "") {
-                    job.update(.mapping) {
-                        $0.fraction = Double(n) / Double(max(total, 1))
-                        $0.detail = "Retry: registered \(n) of \(total) frames"
+            do {
+                try await exec(colmap, args + Self.logArgs, stage: .mapping) { line, job in
+                    if line.contains("Registering image #"),
+                       let open = line.lastIndex(of: "("), let close = line.lastIndex(of: ")"), open < close,
+                       let n = Int(line[line.index(after: open)..<close].split(separator: "=").last ?? "") {
+                        job.update(.mapping) {
+                            $0.fraction = Double(n) / Double(max(total, 1))
+                            $0.detail = "Retry: registered \(n) of \(total) frames"
+                        }
                     }
+                    return false
                 }
-                return false
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch where !Task.isCancelled {
+                // A failed retry must not lose what the first attempt solved.
+                emit("The relaxed attempt found no solution: \(error.localizedDescription)")
             }
             let retryModels = ((try? fm.contentsOfDirectory(at: retryDir, includingPropertiesForKeys: nil)) ?? [])
                 .filter { fm.fileExists(atPath: $0.appendingPathComponent("images.bin").path) }
@@ -667,7 +783,7 @@ final class TrackJob: Identifiable {
             }
         }
         guard let best else {
-            throw PipelineError("COLMAP could not solve the camera. Try a smaller frame step, a higher quality preset, or footage with more parallax.")
+            throw PipelineError.unsolved
         }
         let models = ((try? fm.contentsOfDirectory(at: sparseDir, includingPropertiesForKeys: nil)) ?? [])
             .filter { fm.fileExists(atPath: $0.appendingPathComponent("images.bin").path) }
@@ -679,6 +795,28 @@ final class TrackJob: Identifiable {
         return best
     }
 
+    /// The mapper's snapshot option, whose name depends on the COLMAP version; nil if it has none.
+    private static func snapshotOption(_ colmap: String) async -> String? {
+        let out = OutputBox()
+        _ = try? await ProcessRunner.run(colmap, ["mapper", "-h"]) { out.append($0) }
+        return ["--Mapper.snapshot_frames_freq", "--Mapper.snapshot_images_freq"].first { out.text.contains($0) }
+    }
+
+    /// Shows each new snapshot until cancelled.
+    private func watchSnapshots(in dir: URL) async {
+        var shown: String?
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(1))
+            let names = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
+            // The newest one may still be written; loading fails then and it is tried again.
+            guard let name = names.last, name != shown,
+                  let scene = await Task.detached(operation: { ColmapScene.load(from: dir.appendingPathComponent(name)) }).value,
+                  !Task.isCancelled, status == .running else { continue }
+            shown = name
+            await show(scene)
+        }
+    }
+
     /// The sub-model with the most registered frames.
     private func bestModel() throws -> URL {
         let fm = FileManager.default
@@ -686,7 +824,7 @@ final class TrackJob: Identifiable {
             .filter { fm.fileExists(atPath: $0.appendingPathComponent("images.bin").path) }
         guard let best = models.max(by: { registeredImageCount(inBinaryModel: $0) < registeredImageCount(inBinaryModel: $1) })
         else {
-            throw PipelineError("COLMAP could not solve the camera. Try a smaller frame step, a higher quality preset, or footage with more parallax.")
+            throw PipelineError.unsolved
         }
         return best
     }
@@ -753,7 +891,7 @@ final class TrackJob: Identifiable {
 
         update(.export) { $0.fraction = 0.7; $0.detail = "Writing Blender script…" }
         try writeBlenderFiles(modelDir: modelForBlender)
-        self.model = SparseModel.load(from: textModelDir)
+        if let scene = await Task.detached(operation: { ColmapScene.load(from: model) }).value { await show(scene) }
         update(.export) { $0.detail = "\(s.registeredImages) cameras · \(s.points.formatted()) points" }
     }
 
@@ -775,6 +913,15 @@ final class TrackJob: Identifiable {
             "cameraHeight": settings.detectGround ? settings.cameraHeight : 0,
             "maxPoints": 300_000,
         ]
+        if settings.buildsCloud, let info = cloudInfo {
+            let edited = !cloudEdit.isIdentity && FileManager.default.fileExists(atPath: editedCloudURL.path)
+            meta["mode"] = settings.mode.rawValue
+            meta["cloud"] = "dense/" + (edited ? editedCloudURL : cloudURL).lastPathComponent
+            meta["cloudSpacing"] = info.solveSpacing
+            meta["transform"] = info.transform
+            meta["levelled"] = info.levelled
+            if settings.mode == .cloud && settings.cloud.mesh { meta["mesh"] = "exports/\(name)_mesh.ply" }
+        }
         if settings.undistort && (inputKind == .imageFolder || settings.frameStep == 1 && settings.sampling == .everyNth) {
             // Every frame was undistorted, so the undistorted sequence is a full plate.
             meta["plate"] = "undistorted/images/" + (frameMap.keys.sorted().first ?? "frame_000001.jpg")
@@ -791,11 +938,110 @@ final class TrackJob: Identifiable {
                                        atomically: true, encoding: .utf8)
     }
 
-    // 7. Blender
+    // 7. Dense point cloud
+
+    private func buildCloud(model: URL) async throws {
+        update(.dense) { $0.detail = "Loading the solve…" }
+        guard let scene = await Task.detached(operation: { ColmapScene.load(from: model) }).value else {
+            throw PipelineError("The solved model couldn't be read.")
+        }
+        var options = settings.cloud.engineOptions
+        if settings.maskPeople && FileManager.default.fileExists(atPath: masksDir.path) { options.masksDir = masksDir }
+        let images = imagesDir, opts = options
+        // Hops to the main actor in order, a few times a second at most.
+        let (updates, feed) = AsyncStream.makeStream(of: DenseReconstructor.Update.self, bufferingPolicy: .bufferingNewest(4))
+        let (lines, logFeed) = AsyncStream.makeStream(of: String.self)
+        let watcher = Task { for await u in updates {
+            update(.dense) { $0.fraction = u.fraction; $0.detail = u.detail }
+            if let p = u.preview { depthPreview = NSImage(cgImage: p, size: .zero) }
+        } }
+        let logger = Task { for await l in lines { emit(l) } }
+        defer { feed.finish(); logFeed.finish() }
+        let result = try await DenseReconstructor().run(scene: scene, imagesDir: images, options: opts,
+                                                        log: { logFeed.yield($0) }, progress: { feed.yield($0) })
+        feed.finish(); logFeed.finish()
+        await watcher.value
+        await logger.value
+        update(.dense) { $0.detail = "Saving…" }
+        let dir = denseDir, url = cloudURL
+        try await Task.detached {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try result.writePLY(to: url)
+        }.value
+        cloud = result
+        cloudEdit = CloudEdit()
+        update(.dense) { $0.detail = "\(result.count.formatted()) points" }
+    }
+
+    // 8. Cloud files
+
+    /// Levels the cloud, applies the viewer's edits and writes the files for other apps.
+    private func writeCloudFiles(model: URL) async throws {
+        let s = settings, edit = cloudEdit, url = cloudURL, edited = editedCloudURL, dense = denseDir, out = exportsDir, name = name
+        let loaded = cloud, spacing = Float(cloudInfo?.solveSpacing ?? 0), known = cloudInfo
+        update(.files) { $0.fraction = -1; $0.detail = "Levelling the scene…" }
+        let (all, info, written) = try await Task.detached { () -> (DenseCloud, CloudInfo, Int) in
+            guard let cloud = loaded ?? DenseCloud(ply: url, spacing: spacing) else { throw PipelineError("The point cloud couldn't be read.") }
+            var info: CloudInfo
+            if let known { info = known } else {
+                guard let scene = ColmapScene.load(from: model) else { throw PipelineError("The solved model couldn't be read.") }
+                let a = CloudAligner.transform(cloud: cloud, scene: scene, detectGround: s.detectGround, cameraHeight: s.cameraHeight)
+                let scale = simd_length(SIMD3(a.matrix[0].x, a.matrix[0].y, a.matrix[0].z))
+                info = CloudInfo(points: cloud.count, spacing: Double(cloud.spacing * scale), solveSpacing: Double(cloud.spacing),
+                                 transform: a.matrix.rowMajor, levelled: a.ground)
+            }
+            let fm = FileManager.default
+            var final = cloud
+            try? fm.removeItem(at: edited)
+            if !edit.isIdentity {
+                let r = CloudInfo.viewer * info.matrix.rotationOnly
+                final = cloud.subset(cloud.indices(for: edit, rotation: r, bounds: CloudBounds(cloud, rotation: r)))
+                guard final.count > 0 else { throw PipelineError("The edits remove every point. Widen the crop or lower the filters.") }
+                try final.writePLY(to: edited)
+            }
+            info.points = final.count
+            try fm.createDirectory(at: out, withIntermediateDirectories: true)
+            let zUp = info.matrix
+            var m = zUp
+            if s.cloud.yUp { m = simd_float4x4(rows: [SIMD4(1, 0, 0, 0), SIMD4(0, 0, 1, 0), SIMD4(0, -1, 0, 0), SIMD4(0, 0, 0, 1)]) * zUp }
+            let base = out.appendingPathComponent(name + "_cloud").path
+            try final.writePLY(to: URL(fileURLWithPath: base + ".ply"), transform: m)
+            for (on, ext) in [(s.cloud.exportLAS, "las"), (s.cloud.exportXYZ, "xyz")] {
+                let u = URL(fileURLWithPath: base + "." + ext)
+                if !on { try? fm.removeItem(at: u) } else if ext == "las" { try final.writeLAS(to: u, transform: m) } else { try final.writeXYZ(to: u, transform: m) }
+            }
+            if s.mode == .cloud && s.cloud.mesh { try final.writePLY(to: dense.appendingPathComponent("aligned.ply"), transform: zUp) }
+            return (cloud, info, final.count)
+        }.value
+        cloud = all
+        cloudInfo = info
+        savedEdit = edit
+        emit(info.levelled ? "Levelled on the ground plane." : "No clear ground plane; levelled from the camera's own angle.")
+        update(.files) { $0.detail = "\(written.formatted()) points written" }
+    }
+
+    // 9. Surface mesh
+
+    private func buildMesh(_ colmap: String) async throws {
+        update(.mesh) { $0.fraction = -1; $0.detail = "Wrapping a surface around the points…" }
+        let input = denseDir.appendingPathComponent("aligned.ply"), out = exportsDir.appendingPathComponent("\(name)_mesh.ply")
+        defer { try? FileManager.default.removeItem(at: input) }
+        try? FileManager.default.removeItem(at: out)
+        try await exec(colmap, ["poisson_mesher", "--input_path", input.path, "--output_path", out.path,
+                                "--PoissonMeshing.depth", "\(settings.cloud.meshDetail)",
+                                "--PoissonMeshing.trim", "\(max(5, settings.cloud.meshDetail - 3))",
+                                // The mesher crashes at random when it uses several threads.
+                                "--PoissonMeshing.num_threads", "1"] + Self.logArgs, stage: .mesh) { _, _ in false }
+        guard FileManager.default.fileExists(atPath: out.path) else { throw PipelineError("COLMAP could not build a mesh from this cloud.") }
+        update(.mesh) { $0.detail = out.lastPathComponent }
+    }
+
+    // 10. Blender
 
     private func buildBlend() async throws {
         guard let blender = ToolLocator.blender() else { return }
-        let out = projectDir.appendingPathComponent("\(name)_track.blend")
+        let out = projectDir.appendingPathComponent("\(name)_\(settings.mode.rawValue).blend")
+        try writeBlenderFiles(modelDir: settings.undistort && settings.mode == .track ? "undistorted_txt" : "sparse_txt")
         update(.blender) { $0.fraction = -1; $0.detail = "Launching Blender in background…" }
         try await exec(blender, ["--background", "--factory-startup",
                                  "--python", projectDir.appendingPathComponent(BlenderScript.fileName).path,

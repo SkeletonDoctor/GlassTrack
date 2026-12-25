@@ -118,6 +118,145 @@ def points_node_group(radius, material):
     return ng
 
 
+def cinematic_material(attribute_type):
+    """Emission from the point's own colour, with the grade done by the scene's view transform."""
+    name = "GlassTrack_Cinematic_" + attribute_type.title()
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    attr = nt.nodes.new("ShaderNodeAttribute")
+    attr.attribute_name = "Col"
+    attr.attribute_type = attribute_type
+    emit = nt.nodes.new("ShaderNodeEmission")
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    nt.links.new(attr.outputs["Color"], emit.inputs["Color"])
+    nt.links.new(emit.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def cinematic_node_group(radius, extent):
+    """Surfaces that break into loose, drifting square points. Sliders appear on the modifier.
+    The viewport shows plain points so it stays fast; renders get camera-facing squares."""
+    ng = bpy.data.node_groups.new("GlassTrack_Cinematic", "GeometryNodeTree")
+    ng.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    def slider(name, value, high):
+        s = ng.interface.new_socket(name=name, in_out="INPUT", socket_type="NodeSocketFloat")
+        s.default_value, s.min_value, s.max_value = value, 0.0, high
+    slider("Point Size", 1.0, 10.0)
+    slider("Big Points", 0.5, 1.0)
+    slider("Break Up", 0.45, 1.0)
+    slider("Loose Points", 0.4, 1.0)
+    slider("Drift", 0.35, 1.0)
+    N, L = ng.nodes, ng.links
+    gin, gout = N.new("NodeGroupInput"), N.new("NodeGroupOutput")
+
+    def put(socket, v):
+        if isinstance(v, bpy.types.NodeSocket):
+            L.new(v, socket)
+        else:
+            socket.default_value = v
+    def math(op, a, b=0.0, c=0.0):
+        n = N.new("ShaderNodeMath"); n.operation = op
+        put(n.inputs[0], a); put(n.inputs[1], b); put(n.inputs[2], c)
+        return n.outputs[0]
+    def vec(op, a, b=None, scale=None):
+        n = N.new("ShaderNodeVectorMath"); n.operation = op
+        put(n.inputs[0], a)
+        if b is not None: put(n.inputs[1], b)
+        if scale is not None: put(n.inputs["Scale"], scale)
+        return n.outputs[0]
+    def rand(seed):
+        n = N.new("FunctionNodeRandomValue"); n.data_type = "FLOAT"
+        next(i for i in n.inputs if i.name == "Seed").default_value = seed
+        return next(o for o in n.outputs if o.enabled)
+    def step(v, low, high):
+        n = N.new("ShaderNodeMapRange"); n.interpolation_type = "SMOOTHSTEP"
+        put(n.inputs["Value"], v); put(n.inputs["From Min"], low); put(n.inputs["From Max"], high)
+        return n.outputs[0]
+    def noise(vector, scale, w=0.0):
+        n = N.new("ShaderNodeTexNoise"); n.noise_dimensions = "4D"
+        put(n.inputs["Vector"], vector); put(n.inputs["Scale"], scale); put(n.inputs["W"], w)
+        n.inputs["Detail"].default_value = 2.0
+        return n
+
+    size, big, breakup, loose_amount, drift = (gin.outputs[k] for k in ("Point Size", "Big Points", "Break Up", "Loose Points", "Drift"))
+    pos = N.new("GeometryNodeInputPosition").outputs[0]
+    patch = noise(pos, 1.6 / extent).outputs[0]
+    loose = math("MULTIPLY", step(patch, math("SUBTRACT", 0.68, math("MULTIPLY", breakup, 0.4)), math("SUBTRACT", 0.80, math("MULTIPLY", breakup, 0.36))),
+                 math("GREATER_THAN", breakup, 0.001))
+
+    m2p = N.new("GeometryNodeMeshToPoints")
+    L.new(gin.outputs["Geometry"], m2p.inputs["Mesh"])
+    put(m2p.inputs["Radius"], math("MULTIPLY", math("MULTIPLY", size, radius),
+        math("MULTIPLY", math("ADD", 0.75, math("MULTIPLY", rand(1), 0.5)),
+             math("ADD", 1.0, math("MULTIPLY", math("MULTIPLY", math("POWER", rand(2), 14.0), math("MULTIPLY", big, 5.0)), math("ADD", loose, 0.35))))))
+    cut = N.new("GeometryNodeDeleteGeometry"); cut.domain = "POINT"
+    L.new(m2p.outputs[0], cut.inputs["Geometry"])
+    put(cut.inputs["Selection"], math("LESS_THAN", rand(3), math("MULTIPLY", loose, 0.72)))
+
+    # Each point's own direction, plus a slow wander that repeats nowhere.
+    direction = N.new("FunctionNodeRandomValue"); direction.data_type = "FLOAT_VECTOR"
+    direction.inputs["Min"].default_value = (-1, -1, -1); direction.inputs["Max"].default_value = (1, 1, 1)
+    out_dir = vec("NORMALIZE", next(o for o in direction.outputs if o.enabled))
+    seconds = N.new("GeometryNodeInputSceneTime").outputs["Seconds"]
+    wander = vec("SUBTRACT", noise(vec("ADD", pos, vec("SCALE", out_dir, scale=extent)), 3.0 / extent, math("MULTIPLY", seconds, 0.12)).outputs["Color"], (0.5, 0.5, 0.5))
+    lift = math("ADD", math("MULTIPLY", math("MULTIPLY", loose, math("ADD", 0.02, math("MULTIPLY", math("POWER", rand(4), 7.0), 0.55))), math("ADD", loose_amount, 0.25)),
+                math("MULTIPLY", math("POWER", rand(5), 60.0), loose_amount))
+    lift = math("MULTIPLY", lift, extent / 3.0)
+    move = N.new("GeometryNodeSetPosition")
+    L.new(cut.outputs[0], move.inputs["Geometry"])
+    put(move.inputs["Offset"], vec("ADD", vec("SCALE", out_dir, scale=lift), vec("SCALE", wander, scale=math("MULTIPLY", math("MULTIPLY", lift, drift), 2.0))))
+
+    # Squares for rendering, turned to the active camera.
+    quad = N.new("GeometryNodeMeshGrid")
+    quad.inputs["Size X"].default_value = quad.inputs["Size Y"].default_value = 2.0
+    quad.inputs["Vertices X"].default_value = quad.inputs["Vertices Y"].default_value = 2
+    cam = N.new("GeometryNodeObjectInfo"); cam.transform_space = "RELATIVE"
+    L.new(N.new("GeometryNodeInputActiveCamera").outputs[0], cam.inputs["Object"])
+    inst = N.new("GeometryNodeInstanceOnPoints")
+    L.new(move.outputs[0], inst.inputs["Points"]); L.new(quad.outputs[0], inst.inputs["Instance"])
+    L.new(cam.outputs["Rotation"], inst.inputs["Rotation"]); L.new(N.new("GeometryNodeInputRadius").outputs[0], inst.inputs["Scale"])
+    def material(geometry, kind):
+        n = N.new("GeometryNodeSetMaterial"); n.inputs["Material"].default_value = cinematic_material(kind)
+        L.new(geometry, n.inputs["Geometry"])
+        return n.outputs[0]
+    pick = N.new("GeometryNodeSwitch"); pick.input_type = "GEOMETRY"
+    L.new(N.new("GeometryNodeIsViewport").outputs[0], pick.inputs["Switch"])
+    L.new(material(inst.outputs[0], "INSTANCER"), pick.inputs["False"])
+    L.new(material(move.outputs[0], "GEOMETRY"), pick.inputs["True"])
+    L.new(pick.outputs[0], gout.inputs[0])
+    return ng
+
+
+def add_cinematic(ob, radius):
+    """Adds the cinematic look as a modifier. The plain points stay one click away."""
+    try:
+        import numpy as np
+        co = np.empty(len(ob.data.vertices) * 3, "f4")
+        ob.data.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)[::max(1, len(ob.data.vertices) // 20000)]
+        extent = max(float(np.median(np.linalg.norm(co - np.median(co, axis=0), axis=1))), 1e-6)
+        mod = ob.modifiers.new("Cinematic", "NODES")
+        mod.node_group = cinematic_node_group(radius, extent)
+        plain = ob.modifiers.get("Points")
+        if plain:
+            plain.show_viewport = plain.show_render = False
+        world = bpy.context.scene.world or bpy.data.worlds.new("World")
+        bpy.context.scene.world = world
+        world.use_nodes = True
+        for n in world.node_tree.nodes:
+            if n.type == "BACKGROUND":
+                n.inputs["Color"].default_value = (0, 0, 0, 1)
+        print("GlassTrack: added the cinematic look")
+    except Exception as e:
+        print("GlassTrack: cinematic look not available in this Blender version:", e)
+        mod = ob.modifiers.get("Cinematic")
+        if mod:
+            ob.modifiers.remove(mod)
+
+
 def find_ground(pts, cams, up, typical, iterations=3000):
     """RANSAC for the floor: a plane within 35 degrees of level, below every camera, with
     (almost) no points beneath it, i.e. the floor rather than a table, box top or a slice
@@ -171,12 +310,108 @@ def find_ground(pts, cams, up, typical, iterations=3000):
     return nv, nv.dot(Vector(centroid.tolist())), len(inl) / len(P)
 
 
+# --- Dense clouds ------------------------------------------------------------------------
+
+def srgb_to_linear(c):
+    import numpy as np
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def add_dense_cloud(scene, path, name, radius, parent):
+    """Reads GlassTrack's binary PLY straight into a mesh, so millions of points load quickly."""
+    import numpy as np
+    with open(path, "rb") as f:
+        data = f.read()
+    end = data.index(b"end_header\n") + len(b"end_header\n")
+    count = int(data[:end].split(b"element vertex ")[1].split()[0])
+    rows = np.frombuffer(data, count=count, offset=end,
+                         dtype=np.dtype([("p", "<f4", 3), ("n", "<f4", 3), ("c", "u1", 3), ("views", "u1")]))
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(count)
+    me.vertices.foreach_set("co", rows["p"].astype("f4").ravel())
+    rgba = np.ones((count, 4), "f4")
+    rgba[:, :3] = srgb_to_linear(rows["c"].astype("f4") / 255.0)
+    me.color_attributes.new("Col", "FLOAT_COLOR", "POINT").data.foreach_set("color", rgba.ravel())
+    me.attributes.new("normal_dir", "FLOAT_VECTOR", "POINT").data.foreach_set("vector", rows["n"].astype("f4").ravel())
+    me.attributes.new("views", "INT", "POINT").data.foreach_set("value", rows["views"].astype("i4"))
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    scene.collection.objects.link(ob)
+    if parent:
+        ob.parent = parent
+        ob.matrix_parent_inverse = Matrix.Identity(4)
+    mod = ob.modifiers.new("Points", "NODES")
+    mod.node_group = points_node_group(radius, point_material())
+    print("GlassTrack: imported dense cloud, %d points" % count)
+    return ob
+
+
+def matrix_from(rows):
+    return Matrix([rows[i * 4:i * 4 + 4] for i in range(4)])
+
+
+def build_cloud_scene(meta, root, args):
+    """A scene with only the point cloud (and its mesh): no camera, no plate."""
+    scene = bpy.context.scene
+    name = meta.get("name", "COLMAP")
+    if args["out"]:
+        for ob in list(bpy.data.objects):
+            bpy.data.objects.remove(ob, do_unlink=True)
+    root_obj = bpy.data.objects.new(name + "_Scene", None)
+    root_obj.empty_display_type = "ARROWS"
+    root_obj.empty_display_size = 0.5
+    scene.collection.objects.link(root_obj)
+    root_obj.matrix_world = matrix_from(meta["transform"])
+    cloud = add_dense_cloud(scene, os.path.join(root, meta["cloud"]), name + "_Cloud",
+                            0.6 * float(meta.get("cloudSpacing", 0.01)), root_obj)
+    add_cinematic(cloud, 0.6 * float(meta.get("cloudSpacing", 0.01)))
+
+    mesh_path = os.path.join(root, meta["mesh"]) if meta.get("mesh") else None
+    if mesh_path and os.path.exists(mesh_path):
+        before = set(bpy.data.objects)
+        bpy.ops.wm.ply_import(filepath=mesh_path, forward_axis="Y", up_axis="Z", import_colors="SRGB")
+        for ob in set(bpy.data.objects) - before:
+            ob.name = name + "_Mesh"
+            mat = bpy.data.materials.new(name + "_MeshColor")
+            mat.use_nodes = True
+            attr = mat.node_tree.nodes.new("ShaderNodeAttribute")
+            colors = ob.data.color_attributes
+            attr.attribute_name = colors[0].name if len(colors) else "Col"
+            bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bsdf:
+                mat.node_tree.links.new(attr.outputs["Color"], bsdf.inputs["Base Color"])
+                bsdf.inputs["Roughness"].default_value = 0.9
+            ob.data.polygons.foreach_set("use_smooth", [True] * len(ob.data.polygons))   # shared normals keep the GLB small
+            ob.data.materials.append(mat)
+            ob.select_set(True)
+            bpy.context.view_layer.objects.active = ob
+            try:
+                bpy.ops.export_scene.gltf(filepath=os.path.join(root, "exports", name + "_mesh.glb"), use_selection=True,
+                                          export_format="GLB")
+                print("GlassTrack: exported mesh as GLB")
+            except Exception as e:
+                print("GlassTrack: GLB export failed:", e)
+            ob.hide_set(True)      # the cloud is what was asked for; the mesh is one click away
+            ob.hide_render = True
+
+    for area in getattr(bpy.context.screen, "areas", []) or []:
+        if area.type == "VIEW_3D":
+            area.spaces[0].shading.type = "MATERIAL"
+            area.spaces[0].clip_end = 10000
+    if args["out"]:
+        bpy.context.preferences.filepaths.save_version = 0      # no .blend1 copies in the project folder
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(args["out"]))
+        print("GlassTrack: saved", args["out"])
+
+
 def main():
     args = parse_args()
     meta_path = os.path.abspath(args["meta"])
     root = os.path.dirname(meta_path)
     with open(meta_path) as f:
         meta = json.load(f)
+    if meta.get("mode") == "cloud":
+        return build_cloud_scene(meta, root, args)
 
     model_dir = os.path.join(root, meta["model"])
     cams = read_cameras(os.path.join(model_dir, "cameras.txt"))
@@ -262,6 +497,14 @@ def main():
     root_obj.empty_display_size = 0.5
     scene.collection.objects.link(root_obj)
     root_obj.matrix_world = Matrix.Diagonal((scale, scale, scale, 1.0)) @ Matrix.Translation(-centre) @ A.to_4x4()
+    if meta.get("transform"):
+        # The dense cloud's files were already levelled; use the same placement so everything lines up.
+        M = matrix_from(meta["transform"])
+        root_obj.matrix_world = M
+        scale = M.to_scale().x
+        A = M.to_3x3().normalized()
+        centre = -(M.to_translation() / scale)
+        ground = meta.get("levelled") or None
 
     # --- Camera -------------------------------------------------------------------------
     first_cam = cams[images[0]["camera"]]
@@ -332,6 +575,13 @@ def main():
         mod = pc.modifiers.new("Points", "NODES")
         mod.node_group = points_node_group(0.0025 * typical, point_material())
 
+    if meta.get("cloud"):
+        add_dense_cloud(scene, os.path.join(root, meta["cloud"]), name + "_DenseCloud",
+                        0.6 * float(meta.get("cloudSpacing", 0.0025 * typical)), root_obj)
+        if points:
+            pc.hide_set(True)
+            pc.hide_render = True
+
     # --- Ground / shadow catcher ---------------------------------------------------------
     if ground:
         xs = [(A @ Vector(p)).x - centre.x for p, _ in points]
@@ -396,6 +646,7 @@ def main():
         scene.frame_set(frames[0])
 
     if args["out"]:
+        bpy.context.preferences.filepaths.save_version = 0      # no .blend1 copies in the project folder
         bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(args["out"]))
         print("GlassTrack: saved", args["out"])
 

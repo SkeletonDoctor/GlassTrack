@@ -15,7 +15,7 @@ struct SetupView: View {
                         .foregroundStyle(.tint)
                         .symbolEffect(.bounce, value: toolchain.installing)
                     Text("Set Up Your Toolchain")
-                        .font(.system(size: 32, weight: .bold, design: .rounded))
+                        .font(.system(size: 32, weight: .semibold))
                     Text("GlassTrack drives COLMAP and FFmpeg in the background. Missing tools are downloaded and installed for you.")
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
@@ -44,12 +44,12 @@ struct SetupView: View {
 
                 HStack(spacing: 12) {
                     Button("Check Again") { toolchain.refresh() }
-                        .buttonStyle(.liquidGlass())
+                        .buttonStyle(.glass)
                         .controlSize(.large)
                         .disabled(toolchain.installing)
                     if toolchain.installing {
                         Button("Stop") { installTask?.cancel() }
-                            .buttonStyle(.liquidGlass())
+                            .buttonStyle(.glass)
                             .controlSize(.large)
                     } else {
                         Button {
@@ -60,7 +60,7 @@ struct SetupView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
                         }
-                        .buttonStyle(.liquidGlass(.primary))
+                        .buttonStyle(.primaryCompact)
                         .controlSize(.extraLarge)
                     }
                 }
@@ -132,7 +132,7 @@ private struct ToolRow: View {
                     .foregroundStyle(.green)
                     .font(.callout.weight(.medium))
             } else if tool == .blender {
-                Toggle("Install", isOn: $includeBlender).toggleStyle(.liquidGlass)
+                Toggle("Install", isOn: $includeBlender).toggleStyle(.switch)
             } else {
                 Label("Missing", systemImage: "arrow.down.circle")
                     .foregroundStyle(.orange)

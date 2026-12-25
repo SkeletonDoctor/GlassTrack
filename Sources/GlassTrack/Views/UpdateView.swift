@@ -28,7 +28,7 @@ struct UpdateBanner: View {
                 .contentShape(.capsule)
             }
             .buttonStyle(.plain)
-            .glassEffect(.regular.tint(Color.accentColor.opacity(0.7)).interactive(), in: .capsule)
+            .background(Theme.accent.opacity(0.28), in: .capsule)
             .help("See what's new and install it")
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }

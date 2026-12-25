@@ -1,4 +1,5 @@
 import Foundation
+import simd
 import SwiftUI
 
 // MARK: - Quality presets
@@ -118,6 +119,9 @@ enum FrameSampling: String, CaseIterable, Identifiable, Codable {
 // MARK: - Job settings
 
 struct JobSettings: Codable, Equatable {
+    var mode: JobMode = .track
+    var cloud = CloudSettings()
+    var denseCloud = false              // camera tracks only: also build the dense cloud
     var quality: QualityPreset = .balanced
     var sampling: FrameSampling = .everyNth
     var frameStep: Int = 2
@@ -146,6 +150,9 @@ struct JobSettings: Codable, Equatable {
         func v<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
             (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback
         }
+        mode = v(.mode, d.mode)
+        cloud = v(.cloud, d.cloud)
+        denseCloud = v(.denseCloud, d.denseCloud)
         quality = v(.quality, d.quality)
         sampling = v(.sampling, d.sampling)
         frameStep = v(.frameStep, d.frameStep)
@@ -164,12 +171,14 @@ struct JobSettings: Codable, Equatable {
         detectGround = v(.detectGround, d.detectGround)
         cameraHeight = v(.cameraHeight, d.cameraHeight)
     }
+
+    var buildsCloud: Bool { mode == .cloud || denseCloud }
 }
 
 // MARK: - Pipeline stages
 
 enum StageID: String, CaseIterable, Identifiable, Codable {
-    case extract, masks, features, matching, mapping, undistort, export, blender
+    case extract, masks, features, matching, mapping, undistort, export, dense, files, mesh, blender
 
     var id: String { rawValue }
 
@@ -182,6 +191,9 @@ enum StageID: String, CaseIterable, Identifiable, Codable {
         case .mapping: "Solve Camera"
         case .undistort: "Undistort Frames"
         case .export: "Export Model"
+        case .dense: "Build Point Cloud"
+        case .files: "Write Cloud Files"
+        case .mesh: "Build Surface Mesh"
         case .blender: "Build Blender Scene"
         }
     }
@@ -195,6 +207,9 @@ enum StageID: String, CaseIterable, Identifiable, Codable {
         case .mapping: "camera.metering.matrix"
         case .undistort: "rectangle.dashed"
         case .export: "shippingbox"
+        case .dense: "circle.grid.3x3.fill"
+        case .files: "doc.badge.arrow.up"
+        case .mesh: "triangle"
         case .blender: "cube.transparent"
         }
     }
@@ -209,6 +224,9 @@ enum StageID: String, CaseIterable, Identifiable, Codable {
         case .mapping: 0.35
         case .undistort: 0.07
         case .export: 0.03
+        case .dense: 0.45
+        case .files: 0.02
+        case .mesh: 0.1
         case .blender: 0.05
         }
     }
@@ -233,7 +251,7 @@ enum JobStatus: Equatable, Codable {
     var label: String {
         switch self {
         case .idle: "Ready"
-        case .running: "Tracking…"
+        case .running: "Solving…"
         case .finished: "Solved"
         case .failed: "Failed"
         case .cancelled: "Cancelled"
@@ -271,6 +289,25 @@ struct SolveStats: Equatable, Codable {
     var meanTrackLength: Double?
 }
 
+/// What the dense stage produced, and how solve coordinates map to the exported scene (Z up).
+struct CloudInfo: Equatable, Codable {
+    var points: Int
+    var spacing: Double               // in exported scene units
+    var solveSpacing: Double          // in solve units
+    var transform: [Double]           // 4×4, row by row
+    var levelled: Bool                // true when a ground plane was found
+
+    /// Z up (exports, Blender) -> Y up (the 3D view).
+    static let viewer = simd_float3x3(rows: [SIMD3(1, 0, 0), SIMD3(0, 0, 1), SIMD3(0, -1, 0)])
+
+    var matrix: simd_float4x4 {
+        guard transform.count == 16 else { return matrix_identity_float4x4 }
+        var m = simd_float4x4()
+        for r in 0..<4 { for c in 0..<4 { m[c][r] = Float(transform[r * 4 + c]) } }
+        return m
+    }
+}
+
 /// Everything needed to restore a track after relaunch.
 struct JobSnapshot: Codable {
     var id: UUID
@@ -294,4 +331,8 @@ struct JobSnapshot: Codable {
     var extractWidth: Int?
     var extractHeight: Int?
     var platePath: String?
+    var cloudInfo: CloudInfo?
+    var cloudEdit: CloudEdit?
+    var savedEdit: CloudEdit?
+    var shot: CloudShot?
 }
