@@ -227,6 +227,7 @@ struct NumberField: View {
     var step = 0.01
     var caption = false
     @State private var text = ""
+    @State private var before = ""        // what the field said when editing began
     @State private var from: Double?
     @FocusState private var focused: Bool
 
@@ -243,14 +244,14 @@ struct NumberField: View {
             HStack(spacing: 2) {
                 TextField(title, text: Binding(get: { focused ? text : shown }, set: { text = $0 }))
                     .textFieldStyle(.plain).monospacedDigit().focused($focused).labelsHidden()
-                    .onSubmit { commit(); focused = false }
+                    .onSubmit { focused = false }
                 if !unit.isEmpty { grip(Text(unit).foregroundStyle(.secondary)) }
             }
             .padding(.horizontal, 8).frame(height: 26)
             .background(.white.opacity(focused ? 0.18 : 0.09), in: .rect(cornerRadius: 7, style: .continuous))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onChange(of: focused) { was, now in if now { text = shown } else if was { commit() } }
+        .onChange(of: focused) { was, now in if now { text = shown; before = text } else if was { commit() } }
         .accessibilityElement(children: .contain).accessibilityLabel(title)
     }
 
@@ -268,8 +269,7 @@ struct NumberField: View {
     private func commit() {
         // Accept both decimal signs, whatever the keyboard has.
         let t = text.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: CharacterSet(charactersIn: "0123456789.-").inverted)
-        if text != shown, let v = Double(t), v.isFinite { set(v) }
-        text = shown
+        if text != before, let v = Double(t), v.isFinite { set(v) }
     }
 }
 
