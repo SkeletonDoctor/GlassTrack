@@ -80,8 +80,10 @@ Finished clouds open as film: square points of mixed size, surfaces that dissolv
 - **Place the camera:** drag to orbit or look around, scroll to pan, pinch to zoom, or fly with W A S D and Q E. Type an exact position, pan, tilt, roll and lens in mm, or drag the camera on a map of the scene. Click the picture to focus.
 - **Move it:** slide, push in, rise, pan, tilt, orbit, full turn, spiral, crane, dolly zoom, or a replay of the camera that filmed the original. Set the speed curve, add handheld shake, or keep the camera aimed at one point.
 - **Custom path:** set a view, add a keyframe (**K**), set the next view. Keyframes hold position, angle, lens and focus, and can be dragged along the timeline. Any other move can be turned into keyframes.
+- **Length:** click the time next to the timeline to make the shot anything from half a second to three minutes long.
+- **Undo:** ⌘Z and ⇧⌘Z step through camera, keyframe, look and export changes.
 - **Hold it upright:** Portrait turns the camera on its side, so you see more height instead of a slice of the wide picture.
-- **Export:** 16:9, 4:3, 5:4, 1:1, 1.85:1, 2.39:1, their upright versions such as 9:16 and 4:5, or a custom size, at 1080p, 1440p or 4K. Save HEVC, H.264, ProRes 422 HQ, a PNG sequence or a single still. Guides show thirds, centre and safe areas.
+- **Export:** 16:9, 4:3, 5:4, 1:1, 1.85:1, 2.39:1, their upright versions such as 9:16 and 4:5, or a custom size, at 1080p, 1440p or 4K. Save HEVC, H.264, ProRes 422 HQ, a PNG sequence or a single still. For HEVC and H.264 you can set the bit rate, and the expected file size is shown. Guides show thirds, centre and safe areas.
 
 ## Screenshots
 
@@ -106,11 +108,11 @@ You need Xcode 26 or newer.
 ## Releasing
 Push a version tag. GitHub Actions builds the app, packages the `.zip` and `.dmg`, and publishes the release. Installed copies then offer the update.
 ```bash
-git tag v1.5 && git push origin v1.5
+git tag v1.6 && git push origin v1.6
 ```
-To write the release notes yourself, create the release for the tag on GitHub first; the workflow then only attaches the files. The notes are what users see in the update window. To package locally instead, run `VERSION=1.5 ./scripts/package_release.sh`.
+To write the release notes yourself, create the release for the tag on GitHub first; the workflow then only attaches the files. The notes are what users see in the update window. To package locally instead, run `VERSION=1.6 ./scripts/package_release.sh`.
 
-The updater installs the release asset whose name ends in `.zip`, and reads the version from the tag (`v1.5` → 1.5).
+The updater installs the release asset whose name ends in `.zip`, and reads the version from the tag (`v1.6` → 1.6).
 
 ## Tests
 ```bash

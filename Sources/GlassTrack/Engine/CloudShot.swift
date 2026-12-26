@@ -230,8 +230,10 @@ struct CloudShot: Codable, Equatable {
     var customHeight = 1080
     var fps = 24
     var file: CloudFile = .hevc
+    var bitRate: Double?           // megabits per second for HEVC and H.264; nil = automatic
 
     static let lengths = 0.5...180.0
+    static let bitRates = 1.0...400.0
 
     init() {}
 
@@ -248,6 +250,7 @@ struct CloudShot: Codable, Equatable {
         camera = try? c.decodeIfPresent(CloudCamera.self, forKey: .camera)
         aim = try? c.decodeIfPresent(SIMD3<Float>.self, forKey: .aim)
         frame = try? c.decodeIfPresent(CloudFrame.self, forKey: .frame)
+        bitRate = try? c.decodeIfPresent(Double.self, forKey: .bitRate)
         if move == .path, keys.isEmpty { move = .slide }
         // Up to version 1.4 the size was one of four fixed formats, and ProRes a switch.
         if let o = try? d.container(keyedBy: Old.self) {

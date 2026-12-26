@@ -24,6 +24,7 @@ final class Viewer {
     private(set) var canvas: CanvasKind = .scene
     private var chosen = false        // the user picked a canvas, so stop switching on their behalf
     let cinema = CinemaSession()
+    @ObservationIgnored let history = ShotHistory()
     var frame = 0
     var playing = false { didSet { if playing, !oldValue { play() } } }
     var showPoints = true

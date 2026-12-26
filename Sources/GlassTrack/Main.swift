@@ -198,6 +198,11 @@ struct GlassTrackApp: App {
                 Button("Check for Updates…") { Task { await updater.check(manual: true) } }
                     .disabled(updater.isBusy)
             }
+            CommandGroup(replacing: .undoRedo) {
+                let history = Viewer.shared.history
+                Button(history.undoTitle) { history.undo() }.keyboardShortcut("z")
+                Button(history.redoTitle) { history.redo() }.keyboardShortcut("z", modifiers: [.command, .shift])
+            }
             CommandGroup(before: .sidebar) {
                 let viewer = Viewer.shared
                 Button("3D") { viewer.show(.scene) }.keyboardShortcut("1")

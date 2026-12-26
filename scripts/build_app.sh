@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 APP=build/GlassTrack.app
-VERSION="${VERSION:-1.5}"
-BUILD="${BUILD:-6}"
+VERSION="${VERSION:-1.6}"
+BUILD="${BUILD:-7}"
 swift build -c release --arch arm64
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

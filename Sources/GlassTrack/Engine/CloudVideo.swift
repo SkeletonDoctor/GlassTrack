@@ -95,6 +95,26 @@ extension CloudShot {
     var aspect: Float { Float(size.width) / Float(size.height) }
     var frames: Int { max(1, Int((seconds * Double(fps)).rounded())) }
 
+    /// Megabits per second. Grain and thousands of tiny points need far more data than ordinary footage.
+    var autoBitRate: Double {
+        let pixels = Double(size.width * size.height * fps) / 1_000_000
+        return max(Self.bitRates.lowerBound, min(Self.bitRates.upperBound, (pixels * (file == .h264 ? 0.75 : 0.5)).rounded()))
+    }
+
+    /// What the movie is written with, or nil where the format decides for itself.
+    var usedBitRate: Double? {
+        guard file == .hevc || file == .h264 else { return nil }
+        return bitRate.map { max(Self.bitRates.lowerBound, min(Self.bitRates.upperBound, $0)) } ?? autoBitRate
+    }
+
+    /// Roughly how large the movie gets, in bytes. nil for pictures, which depend on what is in them.
+    var expectedBytes: Double? {
+        if file == .png { return nil }
+        // Apple's figure for ProRes 422 HQ is 220 Mb/s at 1080p and 29.97 fps.
+        let rate = usedBitRate ?? 220 * Double(size.width * size.height * fps) / (1920 * 1080 * 29.97)
+        return rate * 1_000_000 / 8 * Double(frames) / Double(fps)
+    }
+
     /// Why this combination can't be written, if it can't.
     var sizeProblem: String? {
         file == .h264 && size.width * size.height > 4096 * 2304 ? "H.264 can't hold a picture this large. Choose HEVC or a smaller size." : nil
@@ -134,8 +154,7 @@ enum CloudVideo {
                                        AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                                                                    AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                                                                    AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]]
-        // Grain and thousands of tiny points need far more data than ordinary footage.
-        if shot.file != .proRes { settings[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey: w * h * fps / (shot.file == .h264 ? 4 : 2) * (shot.file == .h264 ? 3 : 1)] }
+        if let rate = shot.usedBitRate { settings[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey: Int(rate * 1_000_000)] }
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: canvas.attributes)

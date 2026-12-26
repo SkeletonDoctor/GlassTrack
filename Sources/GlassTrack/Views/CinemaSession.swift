@@ -70,6 +70,7 @@ final class CinemaSession {
             // Untouched shots are held the way the footage was.
             if job.shot == CloudShot(), let f = job.footage?.size { job.shot.portrait = f.height > f.width }
             job.shot.fit(to: frame)
+            Viewer.shared.history.settle(job, self)
             (renderer, home, take, loaded, problem) = (r, camera, path, (cloud.id, edit), nil)
             shown = cloud.id
             dots = stride(from: 0, to: points.count, by: max(1, points.count / 2600)).map {
@@ -107,6 +108,21 @@ final class CinemaSession {
         previewing = false
         free = nil
         playhead = max(0, min(1, t))
+    }
+
+    /// Changes how long the shot lasts. The playhead stays at the same point of the move, also while playing.
+    func setLength(_ s: Double) {
+        guard let job else { return }
+        let t = now
+        job.shot.seconds = max(CloudShot.lengths.lowerBound, min(CloudShot.lengths.upperBound, s))
+        started = CACurrentMediaTime() - t * job.shot.seconds
+    }
+
+    /// Puts an earlier state back, for undo.
+    func restore(_ shot: CloudShot, free: CloudCamera?, playhead t: Double, job: TrackJob) {
+        let at = now
+        job.shot = shot
+        if previewing { started = CACurrentMediaTime() - at * shot.seconds } else { (self.free, playhead) = (free, t) }
     }
 
     /// The clock for drifting points. While playing it is the movie's own, so the preview is what gets exported.

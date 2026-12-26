@@ -105,7 +105,7 @@ struct CinemaControls: View {
                 MenuRow(title: "Speed", selection: $job.shot.ease, options: CloudEase.allCases) { $0.title }
             }
             amount("Handheld shake", $job.shot.shake)
-            SettingRow("Length") { NumberField("Length", value: $job.shot.seconds, range: CloudShot.lengths, digits: 1, unit: "s", step: 0.05).frame(width: 74) }
+            LengthRow(job: job, session: session)
             if job.shot.move != .path {
                 Button("Edit as Keyframes") { session.makeKeys() }.buttonStyle(.quiet).help("Turns this move into a custom path you can change point by point")
             }
@@ -140,12 +140,30 @@ struct CinemaControls: View {
         }
         Rule()
         PanelSection("Movie") {
+            LengthRow(job: job, session: session)
             MenuRow(title: "File", note: job.shot.file.note, selection: $job.shot.file, options: CloudFile.allCases) { $0.title }
             SettingRow("Frame rate") {
                 Picker("Frame rate", selection: $job.shot.fps) { ForEach([24, 25, 30, 50, 60], id: \.self) { Text("\($0) fps").tag($0) } }
                     .pickerStyle(.menu).buttonStyle(.borderless).tint(.primary).fixedSize()
             }
-            Text("\(String(job.shot.size.width)) × \(String(job.shot.size.height)), \(job.shot.frames) frames, \(String(format: "%.1f", job.shot.seconds)) seconds")
+            if let used = job.shot.usedBitRate {
+                SettingRow("Bit rate") {
+                    Picker("Bit rate", selection: Binding(get: { job.shot.bitRate != nil }, set: { job.shot.bitRate = $0 ? used : nil })) {
+                        Text("Automatic (\(Int(job.shot.autoBitRate)) Mbps)").tag(false)
+                        Text("Custom").tag(true)
+                    }
+                    .pickerStyle(.menu).buttonStyle(.borderless).tint(.primary).fixedSize()
+                }
+                if job.shot.bitRate != nil {
+                    HStack(spacing: 10) {
+                        // Even steps along the slider feel like even steps in quality.
+                        Slider(value: Binding(get: { log(used) }, set: { job.shot.bitRate = exp($0).rounded() }), in: log(CloudShot.bitRates.lowerBound)...log(CloudShot.bitRates.upperBound)) { Text("Bit rate") }
+                            .labelsHidden().controlSize(.small)
+                        NumberField("Megabits per second", value: Binding(get: { used }, set: { job.shot.bitRate = $0 }), range: CloudShot.bitRates, digits: 0, unit: "Mbps", step: 0.5).frame(width: 96)
+                    }
+                }
+            }
+            Text("\(String(job.shot.size.width)) × \(String(job.shot.size.height)), \(job.shot.frames) frames" + (job.shot.expectedBytes.map { ", about " + Int64($0).formatted(.byteCount(style: .file)) } ?? ""))
                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             if let p = session.exportProgress {
                 HStack(spacing: 10) {

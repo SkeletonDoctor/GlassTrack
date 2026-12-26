@@ -156,6 +156,7 @@ private struct JobCanvas: View {
         }
         .overlay(alignment: .top) { topBar.padding(.top, 12).padding(.leading, viewer.panelsHidden ? 100 : left).padding(.trailing, right) }
         .overlay(alignment: .bottom) { dock.padding(.bottom, 14).padding(.leading, left).padding(.trailing, right) }
+        .modifier(ShotUndo(job: job, viewer: viewer))
         .task(id: job.status == .finished) {
             await job.loadResults()
             viewer.reset(for: job)

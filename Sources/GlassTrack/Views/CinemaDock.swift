@@ -5,6 +5,8 @@ struct CinemaDock: View {
     @Bindable var job: TrackJob
     @Bindable var session: CinemaSession
 
+    @State private var editingLength = false
+
     private var isPath: Bool { job.shot.move == .path }
     private var pending: Bool { session.free != nil }
 
@@ -20,11 +22,22 @@ struct CinemaDock: View {
                 }
                 .help("Preview the shot (Space)").accessibilityLabel(session.previewing ? "Pause" : "Play shot")
                 TimelineView(.animation(minimumInterval: 1 / 30, paused: !session.previewing)) { _ in
-                    HStack(spacing: 12) {
-                        CinemaScrubber(job: job, session: session, now: session.now)
-                        Text(String(format: "%.1f s", session.now * job.shot.seconds)).monospacedDigit().foregroundStyle(.secondary).frame(width: 46, alignment: .trailing)
-                    }
+                    CinemaScrubber(job: job, session: session, now: session.now)
                 }
+                Button { editingLength.toggle() } label: {
+                    HStack(spacing: 4) {
+                        TimelineView(.animation(minimumInterval: 1 / 30, paused: !session.previewing)) { _ in
+                            Text(String(format: "%.1f", session.now * job.shot.seconds)).foregroundStyle(.secondary).frame(minWidth: 26, alignment: .trailing)
+                        }
+                        Text("/").foregroundStyle(.secondary)
+                        Text(String(format: "%.1f s", job.shot.seconds))
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .monospacedDigit().fixedSize().padding(.horizontal, 10).frame(height: 28)
+                    .background(.white.opacity(0.09), in: .capsule).contentShape(.capsule)
+                }
+                .help("Change how long the shot is").accessibilityLabel("Length").accessibilityValue(String(format: "%.1f seconds", job.shot.seconds))
+                .popover(isPresented: $editingLength, arrowEdge: .top) { LengthEditor(job: job, session: session).padding(16).frame(width: 280) }
                 if isPath {
                     Button { session.addKey() } label: {
                         Label("Keyframe", systemImage: "diamond.fill").foregroundStyle(pending ? .black : .primary)
@@ -42,6 +55,40 @@ struct CinemaDock: View {
             .buttonStyle(.plain).lineLimit(1).padding(.horizontal, 18).frame(height: 48).frame(maxWidth: 640).glassEffect(.regular, in: .capsule)
         }
         .animation(.snappy(duration: 0.2), value: pending)
+    }
+}
+
+/// The shot's length, typed or picked.
+private struct LengthEditor: View {
+    @Bindable var job: TrackJob
+    let session: CinemaSession
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LengthRow(job: job, session: session)
+            HStack(spacing: 6) {
+                ForEach([5, 10, 15, 30, 60], id: \.self) { s in
+                    let on = job.shot.seconds == Double(s)
+                    Button { session.setLength(Double(s)) } label: {
+                        Text("\(s) s").monospacedDigit().foregroundStyle(on ? .black : .primary).frame(maxWidth: .infinity).frame(height: 26)
+                            .background(on ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.primary.opacity(0.1)), in: .capsule).contentShape(.capsule)
+                    }
+                    .buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
+                }
+            }
+            Text(job.shot.move == .path ? "Up to 3 minutes. Keyframes spread out to fit." : "Up to 3 minutes. A longer shot moves more slowly.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct LengthRow: View {
+    @Bindable var job: TrackJob
+    let session: CinemaSession
+    var body: some View {
+        SettingRow("Length") {
+            NumberField("Length", value: Binding(get: { job.shot.seconds }, set: session.setLength), range: CloudShot.lengths, digits: 1, unit: "s", step: 0.05).frame(width: 74)
+        }
     }
 }
 
