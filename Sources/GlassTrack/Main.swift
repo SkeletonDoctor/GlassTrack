@@ -72,10 +72,10 @@ enum Entry {
     }
 
     /// Renders a cinematic movie of a cloud:
-    /// GlassTrack --cloud-video <project folder> <out.mp4|out.mov> [preset] [move] [seconds] [cloud.ply]
+    /// GlassTrack --cloud-video <project folder> <out.mp4|out.mov|out.png|folder> [preset] [move] [seconds] [cloud.ply] [shot.json]
     static func runCloudVideoCLI(_ a: [String]) {
         guard a.count >= 2 else {
-            print("usage: GlassTrack --cloud-video <project folder> <out.mp4|out.mov> [\(CloudPreset.allCases.map(\.rawValue).joined(separator: "|"))] [\(CloudMove.allCases.map(\.rawValue).joined(separator: "|"))] [seconds] [cloud.ply]")
+            print("usage: GlassTrack --cloud-video <project folder> <out.mp4|out.mov> [\(CloudPreset.allCases.map(\.rawValue).joined(separator: "|"))] [\(CloudMove.allCases.map(\.rawValue).joined(separator: "|"))] [seconds] [cloud.ply] [shot.json]")
             exit(2)
         }
         let dir = URL(fileURLWithPath: a[0]), out = URL(fileURLWithPath: a[1])
@@ -89,13 +89,17 @@ enum Entry {
                 if a.count > 2, let p = CloudPreset(rawValue: a[2]) { shot.style = p.style }
                 if a.count > 3, let m = CloudMove(rawValue: a[3]) { shot.move = m }
                 if a.count > 4, let s = Double(a[4]) { shot.seconds = s }
-                shot.proRes = out.pathExtension == "mov"
+                if out.pathExtension == "mov" { shot.file = .proRes } else if out.pathExtension.isEmpty { shot.file = .png }
+                // A saved shot replaces all of the above.
+                if a.count > 6 { shot = try JSONDecoder().decode(CloudShot.self, from: Data(contentsOf: URL(fileURLWithPath: a[6]))) }
                 let model = scene.sparse, frame = CloudFrame(points: cloud.positions, rotation: model.alignment)
-                let cam = scene.images.first.flatMap { scene.cameras[$0.camera] }
-                let camera = frame.camera(for: model, points: cloud.positions, halfHeight: cam.map { Float($0.height) / 2 / $0.pinhole.y } ?? 0.36)
+                let half = scene.images.first.flatMap { scene.cameras[$0.camera] }.map { Float(max($0.width, $0.height)) / 2 / $0.pinhole.x } ?? 0.64
+                let camera = frame.camera(for: model, points: cloud.positions, halfLong: half)
+                let take = frame.take(for: model, numbers: [:], fps: 24, halfLong: half, distance: camera.distance)
                 let renderer = try CloudRenderer(), start = Date()
                 renderer.load(CloudRenderer.pack(cloud, edit: CloudEdit(), frame: frame), spacing: cloud.estimatedSpacing * frame.scale, home: camera)
-                try await CloudVideo.export(renderer: renderer, shot: shot, camera: camera, to: out) { _ in }
+                if out.pathExtension == "png" { try await CloudVideo.still(renderer: renderer, shot: shot, pose: shot.pose(at: 0.5, home: camera, take: take), time: 0, to: out) }
+                else { try await CloudVideo.export(renderer: renderer, shot: shot, home: camera, take: take, to: out) { _ in } }
                 print(String(format: "Rendered %.0f s of video in %.1f s: %@", shot.seconds, Date().timeIntervalSince(start), out.path))
                 exit(0)
             } catch {
@@ -159,7 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         MainActor.assumeIsolated {
             // SwiftUI's onOpenURL usually handles this; it can also call us with an empty list.
-            if let url = urls.first { JobStore.shared.pendingOpen = url }
+            if !urls.isEmpty { JobStore.shared.pendingOpen = urls }
         }
     }
 }
@@ -178,7 +182,7 @@ struct GlassTrackApp: App {
                 .environment(updater)
                 .frame(minWidth: 1040, minHeight: 680)
                 .onAppear { updater.startAutomaticChecks() }
-                .onOpenURL { store.pendingOpen = $0 }
+                .onOpenURL { store.pendingOpen = [$0] }
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
         .handlesExternalEvents(matching: ["*"])
@@ -246,8 +250,8 @@ final class JobStore {
         }
     }
     /// Footage opened via Finder / Dock, picked up by the New Track screen.
-    var pendingOpen: URL? {
-        didSet { if pendingOpen != nil { selection = nil } }
+    var pendingOpen: [URL] = [] {
+        didSet { if !pendingOpen.isEmpty { selection = nil } }
     }
 
     var outputRoot: URL {

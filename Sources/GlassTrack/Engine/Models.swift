@@ -335,4 +335,5 @@ struct JobSnapshot: Codable {
     var cloudEdit: CloudEdit?
     var savedEdit: CloudEdit?
     var shot: CloudShot?
+    var photoPaths: [String]?
 }

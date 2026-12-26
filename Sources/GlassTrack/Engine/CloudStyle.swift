@@ -49,75 +49,8 @@ enum CloudPreset: String, CaseIterable, Identifiable {
     }
 }
 
-enum CloudMove: String, CaseIterable, Identifiable, Codable {
-    case slide, push, orbit, rise, still
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .slide: "Slide"
-        case .push: "Push in"
-        case .orbit: "Orbit"
-        case .rise: "Rise"
-        case .still: "Still"
-        }
-    }
-}
-
-/// Where the virtual camera is, as an orbit around a target. View units, Y up.
-struct CloudCamera: Codable, Equatable {
-    var target = SIMD3<Float>.zero
-    var distance: Float = 6
-    var yaw: Float = 0
-    var pitch: Float = 0
-    var fov: Float = 40            // vertical, degrees
-
-    var forward: SIMD3<Float> { SIMD3(sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch)) }
-    var right: SIMD3<Float> { simd_normalize(simd_cross(forward, SIMD3(0, 1, 0))) }
-    var eye: SIMD3<Float> { target - forward * distance }
-
-    init() {}
-    init(eye: SIMD3<Float>, forward f: SIMD3<Float>, distance d: Float, fov: Float) {
-        yaw = atan2(f.x, -f.z)
-        pitch = max(-1.45, min(1.45, asin(max(-1, min(1, f.y)))))
-        distance = d
-        self.fov = fov
-        target = eye + forward * d
-    }
-
-    /// The camera at `t` (0…1) of a move centred on this framing.
-    func moved(_ move: CloudMove, amount: Float, t: Float) -> CloudCamera {
-        var c = self
-        let e = t * t * (3 - 2 * t) * 0.35 + t * 0.65, s = (e - 0.5) * amount    // mostly even, soft at the ends
-        switch move {
-        case .still: break
-        case .slide: c.target += right * s * distance * 0.35; c.yaw -= s * 0.16
-        case .push: c.distance = max(0.05, distance * (1 - s * 0.6))
-        case .orbit: c.yaw += s * 0.9
-        case .rise: c.target.y += s * distance * 0.3; c.pitch -= s * 0.18
-        }
-        return c
-    }
-
-    var view: simd_float4x4 {
-        let f = forward, r = right, u = simd_cross(r, f), e = eye
-        return simd_float4x4(rows: [SIMD4(r, -simd_dot(r, e)), SIMD4(u, -simd_dot(u, e)), SIMD4(-f, simd_dot(f, e)), SIMD4(0, 0, 0, 1)])
-    }
-}
-
-/// Everything that makes a cinematic shot, saved with the job.
-struct CloudShot: Codable, Equatable {
-    var style = CloudStyle()
-    var camera: CloudCamera?       // nil = framed automatically from the footage
-    var move: CloudMove = .slide
-    var moveAmount = 0.5
-    var seconds = 8.0
-    var format: CloudVideoFormat = .wide
-    var fps = 24
-    var proRes = false
-}
-
 /// Solve coordinates -> view units: upright, centred on the median point, median spread of 3.
-struct CloudFrame {
+struct CloudFrame: Equatable {
     var rotation = matrix_identity_float3x3
     var center = SIMD3<Float>.zero
     var scale: Float = 1
@@ -134,7 +67,8 @@ struct CloudFrame {
     }
 
     /// The view from the middle of the shot, where the cloud is most complete.
-    func camera(for model: SparseModel, points: [SIMD3<Float>], halfHeight: Float) -> CloudCamera {
+    /// `halfLong` is half the picture's long edge divided by the focal length.
+    func camera(for model: SparseModel, points: [SIMD3<Float>], halfLong: Float) -> CloudCamera {
         guard !model.cameras.isEmpty else { return CloudCamera() }
         let cam = model.cameras[model.cameras.count / 2]
         let eye = place(cam.center), f = simd_normalize(rotation * cam.rotation * SIMD3<Float>(0, 0, 1))
@@ -143,7 +77,34 @@ struct CloudFrame {
             let d = place(points[i]) - eye, z = simd_dot(d, f)
             return z > 0.05 && simd_length(d - f * z) < z * 0.3 ? z : nil
         }.sorted()
-        let fov = min(60, max(25, 2 * atan(halfHeight) * 180 / .pi))
+        let fov = min(60, max(25, 2 * atan(halfLong * 9 / 16) * 180 / .pi))
         return CloudCamera(eye: eye, forward: f, distance: depths.isEmpty ? 5 : depths[depths.count / 3], fov: fov)
+    }
+
+    /// The solved camera path, for replaying the original shot. `numbers` gives each picture's frame number.
+    func take(for model: SparseModel, numbers: [String: Int], fps: Double, halfLong: Float, distance: Float) -> CloudTake {
+        let cams = model.cameras.enumerated().map { (numbers[$1.name] ?? $0, $1) }.sorted { $0.0 < $1.0 }
+        guard let first = cams.first?.0, let last = cams.last?.0, last > first else { return CloudTake() }
+        let poses = cams.map { n, c -> CloudTake.Pose in
+            let r = rotation * c.rotation
+            return CloudTake.Pose(t: Float(n - first) / Float(last - first), eye: place(c.center), forward: r * SIMD3(0, 0, 1), up: r * SIMD3(0, -1, 0))
+        }
+        return CloudTake(poses: poses, distance: distance, fov: 2 * atan(halfLong * 9 / 16) * 180 / .pi,
+                         seconds: numbers.isEmpty ? 0 : Double(last - first) / max(fps, 1))
+    }
+}
+
+extension CloudFrame: Codable {
+    private enum Keys: String, CodingKey { case x, y, z, center, scale }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: Keys.self)
+        rotation = simd_float3x3(try c.decode(SIMD3<Float>.self, forKey: .x), try c.decode(SIMD3<Float>.self, forKey: .y), try c.decode(SIMD3<Float>.self, forKey: .z))
+        center = try c.decode(SIMD3<Float>.self, forKey: .center)
+        scale = try c.decode(Float.self, forKey: .scale)
+    }
+    func encode(to e: Encoder) throws {
+        var c = e.container(keyedBy: Keys.self)
+        try c.encode(rotation.columns.0, forKey: .x); try c.encode(rotation.columns.1, forKey: .y); try c.encode(rotation.columns.2, forKey: .z)
+        try c.encode(center, forKey: .center); try c.encode(scale, forKey: .scale)
     }
 }

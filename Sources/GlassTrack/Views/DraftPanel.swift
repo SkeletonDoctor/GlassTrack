@@ -40,7 +40,7 @@ struct DraftPanel: View {
                 .padding(18)
             }
             .scrollIndicators(.never)
-            PrimaryButton(cloud ? "Build from \(job.estimatedFrames) Frames" : "Track \(job.estimatedFrames) Frames", action: onStart)
+            PrimaryButton("\(cloud ? "Build from" : "Track") \(job.estimatedFrames) \(job.inputKind == .video ? "Frames" : "Photos")", action: onStart)
                 .keyboardShortcut(.defaultAction)
                 .disabled(job.videoInfo == nil && job.imageCount == 0)
                 .padding(.horizontal, 18).padding(.bottom, 18).padding(.top, 10)

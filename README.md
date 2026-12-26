@@ -42,7 +42,7 @@ Before installing, GlassTrack compares the download with the SHA-256 checksum Gi
 Versions 1.2 and older don't have the updater. Download 1.3 or newer by hand once.
 
 ## Two modes
-Drop in a video or a folder of photos and choose what to make:
+Drop in a video, photos or a folder of photos and choose what to make:
 
 - **Camera track.** An animated camera that matches your footage, ready for 3D work.
 - **Point cloud.** A dense, coloured 3D scan of the scene, with no camera and no footage in the result. A camera track can include one too.
@@ -68,6 +68,7 @@ On first launch, missing tools are installed: Homebrew, then `colmap`, `ffmpeg` 
 ## Point cloud
 GlassTrack solves the camera positions first, then compares frames on the GPU to find the depth of every pixel. It keeps the points that several frames agree on. No NVIDIA card is needed.
 
+- **From photos:** drop or choose photos, or a folder of them. iPhone HEIC photos are converted for you. Take 20 to 60 overlapping photos while walking around the subject.
 - **Build settings:** detail (640 to 1920 pixel depth maps), point limit, spacing, how many frames must agree, depth tolerance, how far to reach, stray point removal, and whether to skip sky and plain areas.
 - **Clean up afterwards:** crop box, minimum agreeing frames and thinning. The full cloud is kept, so edits can be undone.
 - **Files:** coloured PLY with normals, plus optional LAS, XYZ and a surface mesh (PLY and GLB).
@@ -76,9 +77,11 @@ GlassTrack solves the camera positions first, then compares frames on the GPU to
 ### Cinematic view
 Finished clouds open as film: square points of mixed size, surfaces that dissolve into loose drifting points, lens blur, glow, a light that travels through the scene, and a colour grade. Start from a preset (Clean, Drift, Dissolve, Light, Night) and adjust from there.
 
-- Drag to orbit, scroll to pan, pinch to zoom, click to focus.
-- Pick a camera move (slide, push in, orbit, rise) and press **Space** to preview it.
-- **Export Movie** writes HEVC or ProRes in 1080p, vertical, square or 4K.
+- **Place the camera:** drag to orbit or look around, scroll to pan, pinch to zoom, or fly with W A S D and Q E. Type an exact position, pan, tilt, roll and lens in mm, or drag the camera on a map of the scene. Click the picture to focus.
+- **Move it:** slide, push in, rise, pan, tilt, orbit, full turn, spiral, crane, dolly zoom, or a replay of the camera that filmed the original. Set the speed curve, add handheld shake, or keep the camera aimed at one point.
+- **Custom path:** set a view, add a keyframe (**K**), set the next view. Keyframes hold position, angle, lens and focus, and can be dragged along the timeline. Any other move can be turned into keyframes.
+- **Hold it upright:** Portrait turns the camera on its side, so you see more height instead of a slice of the wide picture.
+- **Export:** 16:9, 4:3, 5:4, 1:1, 1.85:1, 2.39:1, their upright versions such as 9:16 and 4:5, or a custom size, at 1080p, 1440p or 4K. Save HEVC, H.264, ProRes 422 HQ, a PNG sequence or a single still. Guides show thirds, centre and safe areas.
 
 ## Screenshots
 
@@ -103,11 +106,11 @@ You need Xcode 26 or newer.
 ## Releasing
 Push a version tag. GitHub Actions builds the app, packages the `.zip` and `.dmg`, and publishes the release. Installed copies then offer the update.
 ```bash
-git tag v1.4 && git push origin v1.4
+git tag v1.5 && git push origin v1.5
 ```
-To write the release notes yourself, create the release for the tag on GitHub first; the workflow then only attaches the files. The notes are what users see in the update window. To package locally instead, run `VERSION=1.4 ./scripts/package_release.sh`.
+To write the release notes yourself, create the release for the tag on GitHub first; the workflow then only attaches the files. The notes are what users see in the update window. To package locally instead, run `VERSION=1.5 ./scripts/package_release.sh`.
 
-The updater installs the release asset whose name ends in `.zip`, and reads the version from the tag (`v1.4` → 1.4).
+The updater installs the release asset whose name ends in `.zip`, and reads the version from the tag (`v1.5` → 1.5).
 
 ## Tests
 ```bash

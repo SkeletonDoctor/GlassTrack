@@ -76,7 +76,7 @@ final class Viewer {
     }
 
     func togglePlayback() {
-        if let job, kind(for: job) == .cinema { cinema.previewing.toggle() } else { playing.toggle() }
+        if let job, kind(for: job) == .cinema { cinema.play(!cinema.previewing) } else { playing.toggle() }
     }
 
     func step(_ by: Int) {

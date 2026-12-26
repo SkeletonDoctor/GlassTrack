@@ -20,6 +20,7 @@ final class TrackJob: Identifiable {
     var name: String
     let inputURL: URL
     let inputKind: InputKind
+    private(set) var photos: [URL]?        // picked one by one, rather than a folder or video
     var settings: JobSettings
     var outputRoot: URL
 
@@ -82,6 +83,17 @@ final class TrackJob: Identifiable {
         self.outputRoot = outputRoot
     }
 
+    /// A job made from picked photos rather than a whole folder.
+    convenience init(photos: [URL], settings: JobSettings, outputRoot: URL) {
+        let folder = photos[0].deletingLastPathComponent()
+        self.init(input: folder, settings: settings, outputRoot: outputRoot)
+        self.photos = photos
+        if photos.contains(where: { $0.deletingLastPathComponent() != folder }) { name = "Photos" }
+    }
+
+    /// The pictures to use, when the input isn't a video.
+    var inputImages: [URL] { photos ?? Self.listImages(in: inputURL) }
+
     // MARK: Persistence
 
     init(snapshot s: JobSnapshot) {
@@ -109,6 +121,7 @@ final class TrackJob: Identifiable {
         cloudEdit = s.cloudEdit ?? CloudEdit()
         savedEdit = s.savedEdit ?? CloudEdit()
         shot = s.shot ?? CloudShot()
+        photos = s.photoPaths.map { $0.map { URL(fileURLWithPath: $0) } }
         // Saves from older versions may lack newer stages; add them in pipeline order.
         let optional: Set<StageID> = [.masks, .dense, .files, .mesh]
         stages = StageID.allCases.map { id in
@@ -132,7 +145,7 @@ final class TrackJob: Identifiable {
                     imageCount: imageCount, stats: stats, startedAt: startedAt, finishedAt: finishedAt,
                     blendPath: blendURL?.path, frameMap: frameMap,
                     extractWidth: extractSize?.0, extractHeight: extractSize?.1, platePath: platePath,
-                    cloudInfo: cloudInfo, cloudEdit: cloudEdit, savedEdit: savedEdit, shot: shot)
+                    cloudInfo: cloudInfo, cloudEdit: cloudEdit, savedEdit: savedEdit, shot: shot, photoPaths: photos?.map(\.path))
     }
 
     /// Loads the solve (and the point cloud) for viewing. Runs when a finished job is first shown.
@@ -167,7 +180,7 @@ final class TrackJob: Identifiable {
                 return
             }
         }
-        let first = Self.listImages(in: imagesDir).first ?? Self.listImages(in: inputURL).first
+        let first = Self.listImages(in: imagesDir).first ?? inputImages.first
         if let first { thumbnail = NSImage(contentsOf: first) }
     }
 
@@ -233,13 +246,17 @@ final class TrackJob: Identifiable {
                 thumbnail = NSImage(cgImage: cg, size: .zero)
             }
         } else {
-            let imgs = Self.listImages(in: inputURL)
+            let imgs = inputImages
             imageCount = imgs.count
-            if let first = imgs.first { thumbnail = NSImage(contentsOf: first) }
-            if let first = imgs.first, let rep = NSImageRep(contentsOf: first) {
-                videoInfo = VideoInfo(width: rep.pixelsWide, height: rep.pixelsHigh, fps: 24,
+            let (sizes, picture) = await Task.detached { (imgs.map(PhotoReader.info), imgs.first.flatMap { PhotoReader.upright($0, edge: 1920) }) }.value
+            if let picture { thumbnail = NSImage(cgImage: picture, size: .zero) }
+            if let s = sizes.first {
+                videoInfo = VideoInfo(width: s.width, height: s.height, fps: 24,
                                       frameCount: imgs.count, duration: Double(imgs.count) / 24)
             }
+            // Photos are taken in any order and at any zoom; a long numbered sequence is more likely a film clip.
+            settings.matcher = imgs.count <= 120 ? .exhaustive : .sequential
+            settings.singleCamera = Set(sizes).count <= 1
         }
     }
 
@@ -418,7 +435,7 @@ final class TrackJob: Identifiable {
     func redoCloud(rebuild: Bool) {
         let redo: [StageID] = rebuild ? [.dense, .files, .mesh, .blender] : [.files, .mesh, .blender]
         for i in stages.indices where redo.contains(stages[i].id) { stages[i] = StageProgress(id: stages[i].id) }
-        if rebuild { cloud = nil; cloudInfo = nil; cloudEdit = CloudEdit(); savedEdit = CloudEdit(); shot.camera = nil; shot.style.focus = nil }
+        if rebuild { cloud = nil; cloudInfo = nil; cloudEdit = CloudEdit(); savedEdit = CloudEdit(); if shot.frame == nil { shot.forgetCameras() } }
         blendURL = nil
         status = .idle
     }
@@ -434,7 +451,7 @@ final class TrackJob: Identifiable {
         cloudInfo = nil
         cloudEdit = CloudEdit()
         savedEdit = CloudEdit()
-        shot.camera = nil; shot.style.focus = nil
+        shot.forgetCameras()
         blendURL = nil
     }
 
@@ -460,22 +477,29 @@ final class TrackJob: Identifiable {
 
     private func extractFrames() async throws {
         if inputKind == .imageFolder {
-            let imgs = Self.listImages(in: inputURL)
+            let imgs = inputImages
             guard !imgs.isEmpty else { throw PipelineError("No images found in the folder.") }
+            if let gone = imgs.first(where: { !FileManager.default.fileExists(atPath: $0.path) }) {
+                throw PipelineError("\(gone.lastPathComponent) is no longer where it was (\(gone.deletingLastPathComponent().path)).")
+            }
             let limit = settings.maxFrames > 0 ? min(settings.maxFrames, imgs.count) : imgs.count
-            var frames: [String: Int] = [:]
+            var frames: [String: Int] = [:], converted = 0
             for (i, src) in imgs.prefix(limit).enumerated() {
-                let name = String(format: "frame_%06d.%@", i + 1, src.pathExtension.lowercased())
+                try Task.checkCancellation()
+                let convert = await Task.detached { PhotoReader.needsConversion(src) }.value
+                let name = String(format: "frame_%06d.%@", i + 1, convert ? "jpg" : src.pathExtension.lowercased())
                 let dst = imagesDir.appendingPathComponent(name)
                 try? FileManager.default.removeItem(at: dst)
-                try FileManager.default.createSymbolicLink(at: dst, withDestinationURL: src)
+                if convert { try await Task.detached { try PhotoReader.convert(src, to: dst) }.value; converted += 1 }
+                else { try FileManager.default.createSymbolicLink(at: dst, withDestinationURL: src) }
                 frames[name] = i + 1
                 if i % 20 == 0 { update(.extract) { $0.fraction = Double(i) / Double(limit); $0.detail = "\(i)/\(limit) images" } }
             }
             imageCount = limit
             frameMap = frames
             if let v = videoInfo { extractSize = (v.width, v.height) }
-            update(.extract) { $0.detail = "\(limit) images linked" }
+            if converted > 0 { emit("Converted \(converted) of \(limit) photos to upright JPEGs.") }
+            update(.extract) { $0.detail = converted > 0 ? "\(limit) photos, \(converted) converted" : "\(limit) images linked" }
             return
         }
 
@@ -577,7 +601,7 @@ final class TrackJob: Identifiable {
         update(.extract) { $0.detail = detail }
     }
 
-    @ObservationIgnored private var frameMap: [String: Int] = [:]
+    @ObservationIgnored private(set) var frameMap: [String: Int] = [:]
 
     // 1b. Masks
 
@@ -1138,9 +1162,8 @@ final class TrackJob: Identifiable {
     }
 
     static func listImages(in dir: URL) -> [URL] {
-        let exts: Set<String> = ["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp"]
         let items = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-        return items.filter { exts.contains($0.pathExtension.lowercased()) }
+        return items.filter(PhotoReader.isPhoto)
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 

@@ -184,11 +184,18 @@ private struct ExportList: View {
     var refresh = 0
     @State private var files: [URL] = []
 
-    nonisolated private static let order = ["blend", "mp4", "mov", "jsx", "fbx", "abc", "nk", "chan", "ply", "las", "xyz", "glb"]
+    nonisolated private static let order = ["blend", "mp4", "mov", "", "png", "jsx", "fbx", "abc", "nk", "chan", "ply", "las", "xyz", "glb"]
+    /// " 2" for "…_cinematic_2.mp4".
+    private func number(_ u: URL) -> String {
+        u.deletingPathExtension().lastPathComponent.split(separator: "_").last.flatMap { Int($0) }.map { " \($0)" } ?? ""
+    }
+
     private func info(_ u: URL) -> (title: String, use: String, symbol: String) {
         if u.lastPathComponent.hasSuffix("_mesh.ply") { return ("Mesh PLY", "Any 3D app", "triangle") }
         switch u.pathExtension.lowercased() {
-        case "mp4", "mov": return (u.deletingPathExtension().lastPathComponent.contains("cinematic") ? "Movie" + (u.deletingPathExtension().lastPathComponent.split(separator: "_").last.flatMap { Int($0) }.map { " \($0)" } ?? "") : "Movie", u.pathExtension.uppercased(), "film")
+        case "mp4", "mov": return ("Movie" + number(u), u.pathExtension.uppercased(), "film")
+        case "": return ("Pictures" + number(u), "PNG sequence", "photo.stack")
+        case "png": return ("Still" + number(u), "PNG", "photo")
         case "fbx": return ("FBX", "Maya, C4D, Unreal", "cube")
         case "abc": return ("Alembic", "Houdini, Maya", "circle.hexagongrid")
         case "jsx": return ("After Effects", "Script", "sparkles.tv")
@@ -224,7 +231,8 @@ private struct ExportList: View {
         .task(id: [job.finishedAt.map { "\($0)" } ?? "", "\(refresh)"]) {
             let all = (try? FileManager.default.contentsOfDirectory(at: job.exportsDir, includingPropertiesForKeys: nil)) ?? []
             func rank(_ u: URL) -> Int { (Self.order.firstIndex(of: u.pathExtension.lowercased()) ?? 99) * 2 + (u.lastPathComponent.contains("_mesh.") ? 1 : 0) }
-            files = all.filter { Self.order.contains($0.pathExtension.lowercased()) }.sorted { rank($0) < rank($1) }
+            files = all.filter { Self.order.contains($0.pathExtension.lowercased()) && (!$0.pathExtension.isEmpty || $0.lastPathComponent.contains("_cinematic_")) }
+                .sorted { rank($0) != rank($1) ? rank($0) < rank($1) : $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         }
     }
 }

@@ -10,6 +10,7 @@ struct ContentView: View {
     @State private var draft: TrackJob?
     @State private var targeted = false
     @State private var importing = false
+    @State private var refusal: String?
 
     var body: some View {
         @Bindable var updater = updater
@@ -47,13 +48,14 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
         .modifier(TallTitlebar())
         .dropDestination(for: URL.self) { urls, _ in
-            guard toolchain.isReady, let url = urls.first else { return false }
-            load(url)
+            guard toolchain.isReady, !urls.isEmpty else { return false }
+            load(urls)
             return true
         } isTargeted: { targeted = $0 }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .folder]) {
-            if case .success(let url) = $0 { load(url) }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .folder, .image], allowsMultipleSelection: true) {
+            if case .success(let urls) = $0 { load(urls) }
         }
+        .alert("These can’t be used", isPresented: Binding(get: { refusal != nil }, set: { if !$0 { refusal = nil } })) { Button("OK") {} } message: { Text(refusal ?? "") }
         .sheet(isPresented: $updater.showSheet) { UpdateSheet() }
         .onAppear { toolchain.refresh(); consumePending() }
         .onChange(of: store.pendingOpen) { consumePending() }
@@ -62,23 +64,41 @@ struct ContentView: View {
     private var welcome: some View {
         VStack(spacing: 14) {
             Image(systemName: "viewfinder").font(.system(size: 54, weight: .ultraLight)).foregroundStyle(targeted ? Theme.accent : .secondary)
-            Text("Drop a video or a folder of photos").font(.title2.weight(.semibold))
+            Text("Drop a video, photos or a folder").font(.title2.weight(.semibold))
             Text("Track the camera, or scan the scene into a point cloud.").foregroundStyle(.secondary)
-            Button("Choose File…") { importing = true }
+            Button("Choose Files…") { importing = true }
                 .buttonStyle(.primaryCompact).keyboardShortcut("o").padding(.top, 6)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func consumePending() {
-        guard let url = store.pendingOpen else { return }
-        store.pendingOpen = nil
-        load(url)
+        let urls = store.pendingOpen
+        guard !urls.isEmpty else { return }
+        store.pendingOpen = []
+        load(urls)
     }
 
-    private func load(_ url: URL) {
-        _ = url.startAccessingSecurityScopedResource()
-        let job = TrackJob(input: url, settings: store.defaultSettings, outputRoot: store.outputRoot)
+    /// One video or one folder is used as it is. Several files, or a mix of files and folders, become a set of photos.
+    private func load(_ urls: [URL]) {
+        urls.forEach { _ = $0.startAccessingSecurityScopedResource() }
+        func isFolder(_ u: URL) -> Bool { (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+        let job: TrackJob
+        if let video = urls.first(where: { !isFolder($0) && !PhotoReader.isPhoto($0) }) {
+            job = TrackJob(input: video, settings: store.defaultSettings, outputRoot: store.outputRoot)
+        } else if urls.count == 1, let folder = urls.first, isFolder(folder) {
+            guard !TrackJob.listImages(in: folder).isEmpty else { refusal = "There are no photos directly inside “\(folder.lastPathComponent)”."; return }
+            job = TrackJob(input: folder, settings: store.defaultSettings, outputRoot: store.outputRoot)
+        } else {
+            let photos = urls.flatMap { isFolder($0) ? TrackJob.listImages(in: $0) : [$0] }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            guard photos.count > 2 else {
+                refusal = "Depth comes from comparing photos taken from different places. Choose at least 3 that overlap; 20 to 60 work best."
+                return
+            }
+            job = TrackJob(photos: photos, settings: store.defaultSettings, outputRoot: store.outputRoot)
+            job.settings.mode = .cloud
+        }
         if job.inputKind == .imageFolder { job.settings.sampling = .everyNth }
         store.selection = nil
         draft = job

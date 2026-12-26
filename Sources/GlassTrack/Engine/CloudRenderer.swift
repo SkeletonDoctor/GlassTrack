@@ -30,12 +30,15 @@ final class CloudRenderer: @unchecked Sendable {
     private(set) var count = 0
     private var spacing: Float = 0.01
     private var sample: [SIMD3<Float>] = []        // for autofocus and picking
-    private var home = CloudCamera()
+    private(set) var home = CloudCamera()
+    /// Distance from the middle within which most points lie.
+    private(set) var reach: Float = 5
     private var range: SIMD2<Float> = SIMD2(1, 20)
 
     private struct Targets { var size: SIMD2<Int>; var color, depth, linear, blurred: MTLTexture; var glow, scratch: [MTLTexture] }
     private var targets: Targets?
     private var smoothFocus: Float?
+    private var lastTime: Float = 0
 
     init(outputFormat: MTLPixelFormat = .bgra8Unorm) throws {
         guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { throw PipelineError("The cinematic view needs a Mac with Metal support.") }
@@ -83,24 +86,27 @@ final class CloudRenderer: @unchecked Sendable {
         sample = stride(from: 0, to: v.count, by: max(1, v.count / 30_000)).map { SIMD3(v[$0].x, v[$0].y, v[$0].z) }
         let d = sample.map { simd_length($0 - home.eye) }.sorted()
         if !d.isEmpty { range = SIMD2(d[d.count / 50], d[d.count * 9 / 10]) }
+        let out = sample.map { simd_length($0) }.sorted()
+        if !out.isEmpty { reach = out[out.count * 8 / 10] }
         smoothFocus = nil
     }
 
     /// Uses the points another renderer has already loaded, so a movie can render while the window stays live.
     func share(_ o: CloudRenderer) {
-        (vertices, count, spacing, sample, home, range, smoothFocus) = (o.vertices, o.count, o.spacing, o.sample, o.home, o.range, nil)
+        (vertices, count, spacing, sample, home, range, reach, smoothFocus) = (o.vertices, o.count, o.spacing, o.sample, o.home, o.range, o.reach, nil)
     }
 
     // MARK: Focus
 
     /// Distance to what fills the centre of the picture, preferring the nearest solid surface there.
-    func automaticFocus(_ cam: CloudCamera) -> Float {
-        distance(cam, at: .zero, aspect: 1, radius: 0.35) ?? cam.distance
+    func automaticFocus(_ cam: CloudCamera, aspect: Float) -> Float {
+        // The same share of the picture's short side whichever way the camera is held.
+        distance(cam, at: .zero, aspect: aspect, radius: 0.35 * min(1, aspect)) ?? cam.distance
     }
 
-    /// Distance along the view axis at a screen position (-1…1), or nil when nothing is there.
+    /// Distance along the view axis at a screen position (-1…1), or nil when nothing is there. `radius` is in half picture heights.
     func distance(_ cam: CloudCamera, at p: SIMD2<Float>, aspect: Float, radius: Float) -> Float? {
-        let e = cam.eye, f = cam.forward, r = cam.right, u = simd_cross(r, f), h = tan(cam.fov * .pi / 360)
+        let e = cam.eye, f = cam.forward, r = cam.right, u = cam.up, h = cam.halfHeight(aspect)
         let hits = sample.compactMap { q -> Float? in
             let d = q - e, z = simd_dot(d, f)
             guard z > 0.05 else { return nil }
@@ -113,22 +119,26 @@ final class CloudRenderer: @unchecked Sendable {
     // MARK: Drawing
 
     /// Renders one frame. `time` drives the drifting points and the light, in seconds.
-    func draw(to pass: MTLRenderPassDescriptor, width: Int, height: Int, camera: CloudCamera, style s: CloudStyle, time: Float,
-              live: Bool, region: CGRect? = nil, present: MTLDrawable? = nil, done: (() -> Void)? = nil) {
+    func draw(to pass: MTLRenderPassDescriptor, width: Int, height: Int, pose: CloudPose, style s: CloudStyle, time: Float,
+              region: CGRect? = nil, present: MTLDrawable? = nil, done: (() -> Void)? = nil) {
         guard width > 0, height > 0, let t = prepare(width, height), let cb = queue.makeCommandBuffer() else { done?(); return }
-        var focus = Float(s.focus ?? 0)
-        if s.focus == nil {
-            let wanted = automaticFocus(camera)
-            focus = smoothFocus.map { $0 + (wanted - $0) * (live ? 0.08 : 0.05) } ?? wanted
-            smoothFocus = focus
-        }
+        let camera = pose.camera
         let full = CGRect(x: 0, y: 0, width: width, height: height), pic = region ?? full
-        let H = Float(pic.height), px = H / 2 / tan(camera.fov * .pi / 360)
+        let H = Float(pic.height), aspect = Float(pic.width / max(pic.height, 1)), px = H / 2 / camera.halfHeight(aspect)
+        let size0 = max(Float(pic.width), H) * 9 / 16       // blur and glow scale with the long edge, like the lens
+        var focus = Float(pose.focus ?? 0)
+        if pose.focus == nil {
+            // Settles over half a second; a jump in time is a cut.
+            let wanted = automaticFocus(camera, aspect: aspect), dt = time - lastTime
+            focus = smoothFocus.map { dt >= 0 && dt < 0.5 ? $0 + (wanted - $0) * (1 - exp(-dt / 0.5)) : wanted } ?? wanted
+            smoothFocus = focus
+        } else { smoothFocus = focus }
+        lastTime = time
         // The light travels from in front of the lens to the far end, then rests a moment.
         let phase = (time / 5).truncatingRemainder(dividingBy: 1) * 1.35
         let near = max(0, range.x * 0.4), span = max(range.y - near, 0.1)
         var u = Uniforms(view: camera.view, eye: SIMD4(camera.eye, time),
-                         lens: SIMD4(focus, Float(s.blur * s.blur) * H * 0.06, H * 0.028, px),
+                         lens: SIMD4(focus, Float(s.blur * s.blur) * size0 * 0.06, size0 * 0.028, px),
                          points: SIMD4(spacing * Float(s.pointSize) * 1.15, Float(s.variation), Float(s.scatter), Float(s.drift)),
                          extra: SIMD4(Float(s.breakup), Float(s.sweep), near + span * phase, span * 0.09),
                          anchor: SIMD4(home.eye + home.forward * home.distance * 0.25, exp2(Float(s.exposure))),
@@ -178,7 +188,7 @@ final class CloudRenderer: @unchecked Sendable {
                     e.dispatchThreads(MTLSize(width: g.width, height: g.height, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
                     e.endEncoding()
                 }
-                let blur = MPSImageGaussianBlur(device: device, sigma: max(1, Float(g.height) * 0.018))
+                let blur = MPSImageGaussianBlur(device: device, sigma: max(1, size0 * Float(g.height) / Float(height) * 0.018))
                 blur.edgeMode = .clamp
                 blur.encode(commandBuffer: cb, sourceTexture: t.scratch[i], destinationTexture: g)
                 from = g
